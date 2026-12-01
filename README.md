@@ -12,7 +12,7 @@
 [![memory](https://img.shields.io/badge/idle_memory-0.4_MB-2EA043?style=flat-square)](#built-tiny-on-purpose)
 [![verified](https://img.shields.io/badge/behavior_check-299%2F299_cases-8957E5?style=flat-square)](#does-it-work)
 
-[Quickstart](#quickstart) · [Commands](#commands) · [How it works](#how-it-works) · [Caveats](#caveats) · [한국어](#한국어-빠른-시작)
+[Quickstart](#quickstart) · [Docker](#docker) · [Commands](#commands) · [How it works](#how-it-works) · [Caveats](#caveats) · [한국어](#한국어-빠른-시작)
 
 </div>
 
@@ -87,6 +87,28 @@ claude
 
 `claude-*` model names are mapped to Mistral models for you (`mistral-large-4-0`, `claude-*haiku*` → `mistral-medium-latest`); see [`/claude` compat route](#claude-compat-route-v018).
 
+## Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy`, tagged `latest`, `X.Y.Z` and `X.Y` from releases and `edge` from `main`. Each image is about 10 MB: a static musl binary on [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian13`, running as a non-root user, with no shell inside.
+
+```bash
+# store your key as a file; it is mounted as a secret, never passed in an env var
+printf '%s' '<your Mistral Vibe key>' > vibe_api_key && chmod 600 vibe_api_key
+
+docker run -d --name vibe-proxy --restart unless-stopped \
+  -p 127.0.0.1:8788:8788 \
+  -v "$PWD/vibe_api_key:/run/secrets/vibe_api_key:ro" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  ghcr.io/pinion05/vibe-proxy
+```
+
+You can also use the bundled [`compose.yaml`](compose.yaml), which applies the same hardening: `docker compose up -d`.
+
+- **Publish on loopback (`127.0.0.1:8788:8788`) unless you trust the network.** The proxy attaches the stored key to any request that has no `Authorization` header, so anyone who can reach the port can spend your quota. If you need to expose it, either leave the key out (each client then sends its own key) or put it behind authentication.
+- Inside the container the proxy listens on `0.0.0.0:8788`. Configuration uses the same env vars as the binary (`PORT`, `VIBE_PROXY_UPSTREAM`, `VIBE_PROXY_CLAUDE_MODEL`, …). The key file path is set by `VIBE_PROXY_KEY_FILE` (default `/run/secrets/vibe_api_key`).
+- The host-side commands (`install`, `update`, `provider`, `on`/`off`) manage systemd and your local agent configs, so they don't apply inside a container. To point your agents at the container, run `vibe-proxy provider` from a host install, or set the base URLs by hand as shown above.
+- To build the image yourself: `docker build -t vibe-proxy .`. For both architectures, run `docker buildx build --platform linux/amd64,linux/arm64 .`; this cross-compiles natively, with no QEMU.
+
 ## Commands
 
 | Command | What it does |
@@ -100,6 +122,7 @@ claude
 | `vibe-proxy uninstall` | remove the service (keeps your key and the binary) |
 | `vibe-proxy purge` | remove everything: service, key, config dir and the binary itself |
 | `vibe-proxy run` | run in the foreground (what systemd runs; also the default action) |
+| `vibe-proxy health` | exit 0 if the proxy accepts connections on `127.0.0.1:$PORT`, else 1 (the container healthcheck) |
 
 Updating: re-run the install command (the one-liner above) — it replaces the binary atomically, keeps your key and settings, and restarts the service. `vibe-proxy update` does the same without the shell.
 

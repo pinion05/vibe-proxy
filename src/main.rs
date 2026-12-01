@@ -148,6 +148,7 @@ fn main() {
         Some("on") => cmd_on(),
         Some("off") => cmd_off(),
         Some("state") | Some("status") => cmd_state(),
+        Some("health") => cmd_health(),
         Some("login") => cmd_login(&args[1..]),
         Some("provider") => cmd_provider(&args[1..]),
         Some("help") | Some("-h") | Some("--help") => {
@@ -178,6 +179,7 @@ fn print_usage() {
   vibe-proxy provider   pick an installed agent (Claude Code, Codex, OpenCode, pi, …)
                         and a Mistral model; writes the agent's config for you
                         provider restore [agent]  put it back on its old provider
+  vibe-proxy health     exit 0 if the proxy accepts connections (container healthcheck)
   vibe-proxy uninstall  remove the service (keeps your key)
   vibe-proxy purge      remove everything: service, key, config, binary
 
@@ -3330,7 +3332,41 @@ fn read_head(reader: &mut impl BufRead) -> std::io::Result<Option<RequestHead>> 
     }))
 }
 
+/// 프록시가 연결을 받는지 확인(컨테이너 HEALTHCHECK 용 — 셸·curl 없는 이미지에서도 동작).
+/// PORT 를 따르고 127.0.0.1 로 붙는다(컨테이너 안에서는 0.0.0.0 바인드라 닿는다).
+fn cmd_health() {
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8788);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(_) => println!("ok: 127.0.0.1:{} reachable", port),
+        Err(e) => {
+            eprintln!("unhealthy: 127.0.0.1:{}: {}", port, e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// SIGTERM·SIGINT 에 바로 종료. 컨테이너에서 PID 1 은 핸들러가 없는 시그널을 커널이 무시하므로
+/// 이게 없으면 `docker stop` 이 유예 시간(10초)을 다 기다린 뒤 SIGKILL 로 끝난다.
+/// 종료 코드는 시그널로 죽었을 때와 같은 128+signum.
+#[cfg(unix)]
+fn exit_on_term_signals() {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+        fn _exit(code: i32) -> !;
+    }
+    extern "C" fn on_signal(signum: i32) {
+        unsafe { _exit(128 + signum) }
+    }
+    unsafe {
+        signal(15 /* SIGTERM */, on_signal as *const () as usize);
+        signal(2 /* SIGINT */, on_signal as *const () as usize);
+    }
+}
+
 fn run_proxy(args: &[String]) {
+    #[cfg(unix)]
+    exit_on_term_signals();
     let host = flag_value(args, "--host")
         .or_else(|| std::env::var("VIBE_PROXY_HOST").ok())
         .unwrap_or_else(|| "127.0.0.1".into());
