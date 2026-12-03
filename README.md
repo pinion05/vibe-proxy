@@ -11,7 +11,7 @@
 [![license](https://img.shields.io/badge/license-MIT-black?style=flat-square)](LICENSE)
 [![memory](https://img.shields.io/badge/idle_memory-0.4_MB-2EA043?style=flat-square)](#built-tiny-on-purpose)
 
-[Quickstart](#quickstart) · [Commands](#commands) · [Routes](#routes) · [Providers](docs/providers.md) · [Caveats](#caveats) · [한국어](docs/README.ko.md)
+[Quickstart](#quickstart) · [Docker](#docker) · [Commands](#commands) · [Routes](#routes) · [Providers](docs/providers.md) · [Caveats](#caveats) · [한국어](docs/README.ko.md)
 
 </div>
 
@@ -72,6 +72,18 @@ claude
 
 **Any supported agent, no config editing** — `vibe-proxy provider` detects Claude Code, Codex, OpenCode, pi, Goose, Hermes, OpenClaw and DSH, shows the Mistral models with the reasoning levels each one accepts, and writes the agent's config for you (previous file kept as `.bak-vibe-proxy-<timestamp>`) → [docs/providers.md](docs/providers.md)
 
+## Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy` — `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each is about 5 MB: a static binary on [distroless](https://github.com/GoogleContainerTools/distroless), non-root, no shell inside.
+
+```bash
+git clone https://github.com/pinion05/vibe-proxy && cd vibe-proxy
+docker compose run --rm vibe-proxy login   # once — the key lands in the volume
+docker compose up -d                       # listens on 127.0.0.1:8788
+```
+
+**Publish on loopback unless you trust the network** — the proxy attaches the stored key to any request that has no `Authorization` header, so anyone who can reach the port can spend your quota. Plain `docker run`, Kubernetes, building it yourself → [docs/docker.md](docs/docker.md)
+
 ## Commands
 
 | Command | What it does |
@@ -84,6 +96,7 @@ claude
 | `vibe-proxy update` | self-update from the latest GitHub release and restart the service |
 | `vibe-proxy state` | version, service, memory, listener, key, paths, last log lines |
 | `vibe-proxy uninstall` / `purge` | remove the service (keeps key and binary) / remove everything, including the binary |
+| `vibe-proxy health` | exit 0 if the proxy accepts connections on `127.0.0.1:$PORT`, else 1 (the container healthcheck) |
 
 `install` and `run` take `--host` (default `127.0.0.1`) and `--port` (default `8788`), e.g. `vibe-proxy install --host 0.0.0.0` for LAN/Tailscale use. Logs: `journalctl --user -u vibe-proxy -f` (Linux).
 
