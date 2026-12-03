@@ -46,6 +46,7 @@ The proxy attaches the stored key to any request that has no `Authorization` hea
 ```bash
 docker build -t vibe-proxy .
 docker buildx build --platform linux/arm64 --load -t vibe-proxy:arm64 .   # the other architecture, cross-compiled, no QEMU
+docker buildx build --platform linux/amd64,linux/arm64 --push -t <registry>/vibe-proxy:<tag> .   # both at once: goes straight to a registry
 ```
 
 `.github/workflows/docker.yml` builds and publishes the image: `edge` on every push to `main`, the release tags on `v*`.

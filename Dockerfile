@@ -6,8 +6,11 @@
 # (distroless/static: no shell or package manager, non-root by default). TLS roots
 # are compiled in (webpki-roots), so the image needs no CA bundle either.
 #
-# Multi-arch builds cross-compile on the build host with tonistiigi/xx (no QEMU):
-#   docker buildx build --platform linux/amd64,linux/arm64 -t vibe-proxy .
+# Multi-arch builds cross-compile on the build host with tonistiigi/xx (no QEMU).
+# One platform loads into the local image store:
+#   docker buildx build --platform linux/arm64 --load -t vibe-proxy:arm64 .
+# Both platforms at once need a registry (or the containerd image store):
+#   docker buildx build --platform linux/amd64,linux/arm64 --push -t <registry>/vibe-proxy:<tag> .
 
 ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.24
