@@ -40,6 +40,10 @@ RUN --mount=type=bind,source=Cargo.toml,target=Cargo.toml \
     && xx-verify --static "$bin" \
     && cp "$bin" /vibe-proxy
 
+# An empty /config, chowned on COPY below, so a fresh named volume initializes
+# as 65532-owned and `login` can write into it.
+RUN mkdir /config
+
 # ---------------------------------------------------------------------------
 # runtime
 # ---------------------------------------------------------------------------
@@ -51,14 +55,16 @@ LABEL org.opencontainers.image.title="vibe-proxy" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=build --chmod=0555 /vibe-proxy /usr/local/bin/vibe-proxy
+COPY --from=build --chown=65532:65532 /config /config
 
 # Listen on every interface inside the container. Control who can reach it with
 # the published port, e.g. -p 127.0.0.1:8788:8788.
-# The stored key is read from a file. Mount it as a secret at this path; without
-# it, clients must send their own Authorization header.
+# The key and the model cache live under /config: give it a volume and run
+# `login` once. To mount the key as a file instead (e.g. a Kubernetes Secret),
+# set VIBE_PROXY_KEY_FILE.
 ENV VIBE_PROXY_HOST=0.0.0.0 \
     PORT=8788 \
-    VIBE_PROXY_KEY_FILE=/run/secrets/vibe_api_key
+    XDG_CONFIG_HOME=/config
 
 # 65532 = the "nonroot" user of distroless (numeric, so runAsNonRoot can verify it)
 USER 65532:65532

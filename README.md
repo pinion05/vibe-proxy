@@ -74,25 +74,15 @@ claude
 
 ## Docker
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy`, tagged `latest`, `X.Y.Z` and `X.Y` from releases and `edge` from `main`. Each image is about 10 MB: a static musl binary on [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian13`, running as a non-root user, with no shell inside.
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/pinion05/vibe-proxy` — `latest`, `X.Y.Z` and `X.Y` from releases, `edge` from `main`. Each is about 5 MB: a static binary on [distroless](https://github.com/GoogleContainerTools/distroless), non-root, no shell inside.
 
 ```bash
-# store your key as a file; it is mounted as a secret, never passed in an env var
-printf '%s' '<your Mistral Vibe key>' > vibe_api_key && chmod 600 vibe_api_key
-
-docker run -d --name vibe-proxy --restart unless-stopped \
-  -p 127.0.0.1:8788:8788 \
-  -v "$PWD/vibe_api_key:/run/secrets/vibe_api_key:ro" \
-  --read-only --cap-drop ALL --security-opt no-new-privileges \
-  ghcr.io/pinion05/vibe-proxy
+git clone https://github.com/pinion05/vibe-proxy && cd vibe-proxy
+docker compose run --rm vibe-proxy login   # once — the key lands in the volume
+docker compose up -d                       # listens on 127.0.0.1:8788
 ```
 
-You can also use the bundled [`compose.yaml`](compose.yaml), which applies the same hardening: `docker compose up -d`.
-
-- **Publish on loopback (`127.0.0.1:8788:8788`) unless you trust the network.** The proxy attaches the stored key to any request that has no `Authorization` header, so anyone who can reach the port can spend your quota. If you need to expose it, either leave the key out (each client then sends its own key) or put it behind authentication.
-- Inside the container the proxy listens on `0.0.0.0:8788`. Configuration uses the same env vars as the binary (`PORT`, `VIBE_PROXY_UPSTREAM`, `VIBE_PROXY_CLAUDE_MODEL`, …). The key file path is set by `VIBE_PROXY_KEY_FILE` (default `/run/secrets/vibe_api_key`).
-- The host-side commands (`install`, `update`, `provider`, `on`/`off`) manage systemd and your local agent configs, so they don't apply inside a container. To point your agents at the container, run `vibe-proxy provider` from a host install, or set the base URLs by hand as shown above.
-- To build the image yourself: `docker build -t vibe-proxy .`. For both architectures, run `docker buildx build --platform linux/amd64,linux/arm64 .`; this cross-compiles natively, with no QEMU.
+**Publish on loopback unless you trust the network** — the proxy attaches the stored key to any request that has no `Authorization` header, so anyone who can reach the port can spend your quota. Plain `docker run`, Kubernetes, building it yourself → [docs/docker.md](docs/docker.md)
 
 ## Commands
 

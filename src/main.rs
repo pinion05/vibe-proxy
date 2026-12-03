@@ -792,14 +792,14 @@ fn cmd_login(args: &[String]) {
         k
     } else {
         println!("Paste your Mistral Vibe API key (input hidden, Enter to save):");
-        hide_stdin_echo();
+        let no_echo = tty::NoEcho::enter();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() || line.trim().is_empty() {
-            restore_stdin_echo();
+            drop(no_echo); // process::exit 은 drop 을 안 돌린다
             eprintln!("no key entered — nothing saved");
             std::process::exit(1);
         }
-        restore_stdin_echo();
+        drop(no_echo);
         println!();
         line.trim().to_string()
     };
@@ -824,14 +824,6 @@ fn cmd_login(args: &[String]) {
     }
     println!("✓ key saved to {} (mode 600)", path.display());
     println!("  requests without an Authorization header now use this key.");
-}
-
-fn hide_stdin_echo() {
-    let _ = std::process::Command::new("stty").arg("-echo").status();
-}
-
-fn restore_stdin_echo() {
-    let _ = std::process::Command::new("stty").arg("echo").status();
 }
 
 // ---------------------------------------------------------------------------
@@ -2976,6 +2968,36 @@ mod tty {
         }
     }
 
+    /// 에코만 끄는 가드(Drop 에서 복구) — 줄 편집·Ctrl-C 는 그대로. `login` 의 키 입력용.
+    pub struct NoEcho {
+        orig: Termios,
+    }
+
+    impl NoEcho {
+        pub fn enter() -> Option<NoEcho> {
+            unsafe {
+                let mut orig: Termios = std::mem::zeroed();
+                if isatty(0) == 0 || tcgetattr(0, &mut orig) != 0 {
+                    return None;
+                }
+                let mut t = orig;
+                t.c_lflag &= !ECHO;
+                if tcsetattr(0, TCSANOW, &t) != 0 {
+                    return None;
+                }
+                Some(NoEcho { orig })
+            }
+        }
+    }
+
+    impl Drop for NoEcho {
+        fn drop(&mut self) {
+            unsafe {
+                tcsetattr(0, TCSANOW, &self.orig);
+            }
+        }
+    }
+
     pub fn is_tty() -> bool {
         unsafe { isatty(0) != 0 && isatty(1) != 0 }
     }
@@ -2986,6 +3008,12 @@ mod tty {
     pub struct Raw;
     impl Raw {
         pub fn enter() -> Option<Raw> {
+            None
+        }
+    }
+    pub struct NoEcho;
+    impl NoEcho {
+        pub fn enter() -> Option<NoEcho> {
             None
         }
     }
