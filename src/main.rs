@@ -127,6 +127,16 @@ fn load_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// provider 명령이 모델 목록·프로브에 쓸 키: 저장된 키 → VIBE_PROXY_KEY →
+/// MISTRAL_VIBE_API_KEY. BYOK 설치(VIBE_PROXY_KEY_FILE=/dev/null — 클라이언트가
+/// 키를 직접 보내는)는 저장된 키가 없어도 목록을 읽려면 키가 필요하다.
+/// 에이전트 설정에 키를 *embed* 하는 경로는 load_key 만 쓴다 — 환경변수의 키를
+/// 사용자 모르게 설정 파일에 남기지 않기 위해(문서: "only if one is stored").
+fn provider_key() -> Option<String> {
+    let env = |name: &str| std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    load_key().or_else(|| env("VIBE_PROXY_KEY")).or_else(|| env("MISTRAL_VIBE_API_KEY"))
+}
+
 // ---------------------------------------------------------------------------
 // 메인 / 명령 분기
 // ---------------------------------------------------------------------------
@@ -395,6 +405,7 @@ fn cmd_on() {
         None => eprintln!("systemctl not available — is vibe-proxy installed? (vibe-proxy install)"),
     }
     let base = provider_base_url(&[]);
+    // embed 용 키는 저장된 키만(cmd_on 도 목록이 아니라 재적용만 한다)
     let results = reapply_paused(&home_dir(), &base, load_key().as_deref());
     if !results.is_empty() {
         println!("agents switched back to vibe-proxy:");
@@ -542,6 +553,21 @@ fn split_url(url: &str) -> std::io::Result<(String, String, String)> {
     Ok((origin, host.to_string(), path))
 }
 
+/// 오리진 비교용 정규화: 소문자 스킴·호스트 + 효과 포트(https 의 생략된 :443 등).
+/// redirect 가 같은 오리진을 가리키는지 판단할 때 쓴다 — Authorization 을 유지할지 정한다.
+fn same_origin(a: &str, b: &str) -> bool {
+    let norm = |u: &str| -> Option<String> {
+        let (scheme, rest) = u.split_once("://")?;
+        let hostport = rest.split('/').next().unwrap_or("");
+        let (host, port) = hostport.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty()).map(|(h, p)| (h.to_string(), p.to_string())).unwrap_or_else(|| {
+            let default = match scheme.to_ascii_lowercase().as_str() { "https" => "443", "http" => "80", _ => "" };
+            (hostport.to_string(), default.to_string())
+        });
+        Some(format!("{}|{}|{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), port))
+    };
+    norm(a).zip(norm(b)).map(|(x, y)| x == y).unwrap_or(false)
+}
+
 fn resolve_location(base: &str, loc: &str) -> String {
     if loc.contains("://") {
         return loc.to_string();
@@ -568,10 +594,11 @@ fn http_get_auth(url: &str, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u
 /// 최소한의 HTTP 요청(GET·POST JSON, 리다이렉트 추적). body 가 있으면 POST.
 fn http_request(method: &str, url: &str, body: Option<&[u8]>, bearer: Option<&str>) -> std::io::Result<(u16, Vec<u8>)> {
     let mut current = url.to_string();
+    let mut bearer = bearer.map(|k| k.to_string());
     for _ in 0..6 {
         let (origin, host, path) = split_url(&current)?;
         let mut stream: Box<dyn ReadWrite> = connect_upstream(&origin)?;
-        let auth = match bearer {
+        let auth = match bearer.as_deref() {
             Some(k) => format!("Authorization: Bearer {}\r\n", k),
             None => String::new(),
         };
@@ -616,7 +643,14 @@ fn http_request(method: &str, url: &str, body: Option<&[u8]>, bearer: Option<&st
         let body = read_body_full(&mut ureader, ucl, uchunked)?;
         if (300..400).contains(&status) {
             if let Some((_, loc)) = uheaders.iter().find(|(k, _)| k == "location") {
-                current = resolve_location(&current, loc);
+                let next = resolve_location(&current, loc);
+                // 다른 오리진으로 넘어가는 리다이렉트에는 Authorization 을 실어 보내지
+                // 않는다 — 키가 연결된 호스트 밖으로 새는 것을 막는다. 같은 오리진의
+                // 사소한 표기 차(대소문자, 생략된 기본 포트)는 같은 오리진으로 본다.
+                if !same_origin(&current, &next) {
+                    bearer = None;
+                }
+                current = next;
                 continue;
             }
         }
@@ -1080,6 +1114,16 @@ fn read_trimmed(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// 고쳐 쓸 파일을 읽는다. 없으면 빈 문자열, 그 밖의 실패(권한·깨진 UTF-8)는 오류다 —
+/// 빈 파일로 치면 사용자의 설정 전체를 새 내용으로 덮어쓴다.
+fn read_for_edit(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("could not read {}: {} — the file was left unchanged", path.display(), e))),
+    }
+}
+
 // ---- JSONC(주석·뒤쉼표 허용) 최소 스캐너 — opencode.json 용 ----------------------
 
 /// 객체 멤버 하나의 위치: key 시작, 값 시작·끝.
@@ -1134,6 +1178,8 @@ impl<'a> Js<'a> {
                 _ => self.i += 1,
             }
         }
+        // 닫히지 않은 문자열이 `\` 로 끝나면 끝을 하나 넘는다 — 뒤의 슬라이스가 패닉하지 않게
+        self.i = self.s.len();
     }
 
     /// 값 시작 위치에서 값 끝 위치로.
@@ -1246,13 +1292,57 @@ fn jsonc_get_string(text: &str, path: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// path 위치의 객체를 Map 으로. 없거나 객체가 아니면 None.
-fn jsonc_get_object(text: &str, path: &[&str]) -> Option<Map<String, Value>> {
-    let m = jsonc_find(text, path)?;
-    serde_json::from_slice::<Value>(text.as_bytes()[m.value_start..m.value_end].as_ref())
-        .ok()?
-        .as_object()
-        .cloned()
+/// JSONC 값 하나를 읽는다: 주석과 닫는 괄호 앞의 쉼표 하나를 걷어낸 뒤 serde 에 넘긴다.
+fn jsonc_parse(text: &str) -> Option<Value> {
+    let mut js = Js::new(text);
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    loop {
+        let start = js.i;
+        js.skip_ws();
+        if js.i > start {
+            out.push(b' '); // 주석이 갈라놓은 두 토큰이 붙지 않게
+        }
+        let at = js.i;
+        match js.s.get(at) {
+            None => break,
+            Some(b'"') => {
+                js.skip_string();
+                out.extend_from_slice(&js.s[at..js.i]);
+            }
+            Some(b',') => {
+                js.i += 1;
+                js.skip_ws();
+                // 값 뒤의 쉼표만 뒤쉼표다 — `[,]` 나 `{"a":1,,}` 는 그대로 두어 거부되게 한다
+                let after_value = !matches!(out.iter().rev().find(|b| **b != b' '), None | Some(b'{' | b'[' | b',' | b':'));
+                if !(after_value && matches!(js.s.get(js.i), Some(b'}' | b']'))) {
+                    out.push(b',');
+                }
+            }
+            Some(b) => {
+                out.push(*b);
+                js.i += 1;
+            }
+        }
+    }
+    serde_json::from_slice(&out).ok()
+}
+
+/// path 위치의 객체를 Map 으로(주석·뒤쉼표 허용). 멤버가 없으면 Ok(None), 있는데 객체로
+/// 읽지 못하면 Err — 호출자가 "없음"으로 보고 덮어써 저장된 내용을 잃지 않게 구분한다.
+fn jsonc_get_object(text: &str, path: &[&str]) -> Result<Option<Map<String, Value>>, ()> {
+    let mut open = jsonc_root(text).ok_or(())?;
+    for (n, key) in path.iter().enumerate() {
+        let members = Js::new(text).members(open).ok_or(())?;
+        let Some(m) = members.into_iter().find(|m| m.key == *key) else { return Ok(None) };
+        if n + 1 == path.len() {
+            return match jsonc_parse(&text[m.value_start..m.value_end]) {
+                Some(Value::Object(o)) => Ok(Some(o)),
+                _ => Err(()),
+            };
+        }
+        open = m.value_start;
+    }
+    Ok(None)
 }
 
 /// JSONC 텍스트에서 path 위치의 값을 new_value(원문 그대로)로 바꾼다. 없으면
@@ -1295,35 +1385,47 @@ fn jsonc_remove(text: &str, path: &[&str]) -> Option<String> {
     let m = Js::new(&s).members(open)?.into_iter().find(|m| m.key == path[path.len() - 1])?;
     let bytes = s.as_bytes();
     let mut end = m.value_end;
-    // 줄 앞의 들여쓰기와 바로 앞 줄바꿈까지 지워 빈 줄이 남지 않게 한다
+    let mut rest = Js::new(&s);
+    rest.i = end;
+    rest.skip_ws();
+    let comma_follows = bytes.get(rest.i) == Some(&b',');
+    if comma_follows {
+        end = rest.i + 1; // 뒤쪽 쉼표까지
+    }
+    // 줄 앞의 들여쓰기와 바로 앞 줄바꿈까지 지워 빈 줄이 남지 않게 한다. 단, 앞줄에 `//`
+    // 주석이 있고 뒤에 같은 줄 내용이 이어지면 줄바꿈을 남긴다 — 주석이 그 내용을 삼킨다.
     let mut start = m.key_start;
     while start > open + 1 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
         start -= 1;
     }
     if start > open + 1 && bytes[start - 1] == b'\n' {
-        start -= 1;
+        let line_ends = s[end..].trim_start_matches([' ', '\t', '\r']).starts_with('\n');
+        if line_ends || !s[..start - 1].rsplit('\n').next().unwrap_or("").contains("//") {
+            start -= 1;
+        }
     }
-    let mut rest = Js::new(&s);
-    rest.i = end;
-    rest.skip_ws();
-    if bytes.get(rest.i) == Some(&b',') {
-        end = rest.i + 1; // 뒤쪽 쉼표까지
-    } else {
-        // 마지막 멤버: 앞쪽 쉼표를 지운다(공백·주석 건너뛰기)
-        while start > open + 1 {
-            let b = bytes[start - 1];
+    if !comma_follows {
+        // 마지막 멤버: 앞쪽 쉼표를 지운다. 공백·주석은 건너뛰어 쉼표를 찾되, 주석은
+        // 앞 형제의 것이므로 지우지 않는다 — 쉼표 한 바이트만 없앤다.
+        let mut scan = start;
+        let mut comma: Option<usize> = None;
+        while scan > open + 1 {
+            let b = bytes[scan - 1];
             if b.is_ascii_whitespace() {
-                start -= 1;
-            } else if bytes[..start].ends_with(b"*/") {
-                start = s[..start - 2].rfind("/*")?;
+                scan -= 1;
+            } else if s[..scan].ends_with("*/") {
+                scan = s[..scan - 2].rfind("/*")?;
             } else if b == b',' {
-                start -= 1;
+                comma = Some(scan - 1);
                 break;
             } else {
                 break;
             }
         }
         s.replace_range(start..end, "");
+        if let Some(p) = comma {
+            s.replace_range(p..p + 1, "");
+        }
         return Some(s);
     }
     s.replace_range(start..end, "");
@@ -1746,11 +1848,69 @@ fn dsh_existing_models(text: &str) -> Vec<String> {
     out
 }
 
+/// 옛 단수 provider 블록의 모델 항목을 v2.5+ 스키마 모양으로 바꾼다:
+/// map 형식 variants → 배열, reasoning: true → capabilities.reasoning, modalities → capabilities.
+/// 모르는 필드(npm 시절 options 등)는 버린다 — 스키마가 additionalProperties: false 라서.
+fn oc_migrate_legacy_model(id: &str, entry: &Value) -> Value {
+    let mut out = Map::new();
+    let name = vstr(entry, "name").map(str::to_string).unwrap_or_else(|| format!("{} (vibe-proxy)", id));
+    out.insert("name".into(), json!(name));
+    out.insert("type".into(), json!("chat"));
+    if let Some(l) = entry.get("limit") {
+        out.insert("limit".into(), l.clone());
+    }
+    let mut caps = Map::new();
+    caps.insert("tools".into(), json!(true));
+    let inputs: Vec<Value> = match entry.get("modalities").and_then(|m| m.get("input")).and_then(Value::as_array) {
+        Some(a) => a.clone(),
+        None => vec![json!("text")],
+    };
+    caps.insert("input".into(), Value::Array(inputs));
+    caps.insert("output".into(), json!(["text"]));
+    caps.insert("temperature".into(), json!(true));
+    // 옛 reasoning: true + map variants {level: {reasoningEffort}} → capabilities.reasoning + 배열 variants
+    let legacy_variants = entry.get("variants").and_then(Value::as_object);
+    let levels: Vec<String> = legacy_variants
+        .into_iter()
+        .flat_map(|v| v.keys().cloned())
+        .collect();
+    // variants 는 reasoning 표시가 없어도 옮긴다 — 직접 적은 선택지를 잃지 않게.
+    // reasoning 표시도 variants 가 없어도 옮긴다(effort 는 스키마에서 선택 항목이다).
+    if entry.get("reasoning").and_then(Value::as_bool) == Some(true) {
+        let mut reasoning = json!({ "supported": true });
+        if !levels.is_empty() {
+            reasoning["effort"] = json!(levels);
+        }
+        caps.insert("reasoning".into(), reasoning);
+    }
+    if !levels.is_empty() {
+        out.insert("variants".into(), Value::Array(legacy_variants_to_array(entry)));
+    }
+    out.insert("capabilities".into(), Value::Object(caps));
+    Value::Object(out)
+}
+
+/// map 형식 variants {level: {reasoningEffort: level, …}} 를 배열 [{id, settings}] 로. 설정은 그대로 옮긴다.
+fn legacy_variants_to_array(entry: &Value) -> Vec<Value> {
+    entry
+        .get("variants")
+        .and_then(Value::as_object)
+        .map(|v| {
+            v.iter()
+                .map(|(level, cfg)| {
+                    let settings = if cfg.is_object() { cfg.clone() } else { json!({ "reasoningEffort": level }) };
+                    json!({ "id": level, "settings": settings })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 에이전트에 모델(과 reasoning level)을 세팅한다. 쓴 파일 목록을 돌려준다.
 fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>> {
     let (model, base, key, level) = (s.model.id.as_str(), s.base, s.key, s.level);
     let levels = &s.model.reasoning;
-    let vision = s.model.vision;
+    let vision = s.model.vision.unwrap_or(false);
     let need_key = |agent: &str| -> std::io::Result<&str> {
         key.ok_or_else(|| {
             invalid(format!(
@@ -1824,7 +1984,7 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         }
         "codex" => {
             // 키는 env_key 없이 — 인증 헤더가 없으면 프록시가 저장된 키를 넣는다
-            let text = read_trimmed(&codex_config(home));
+            let text = read_for_edit(&codex_config(home))?;
             let text = toml_set_top(&text, "model", &format!("\"{}\"", model));
             let text = toml_set_top(&text, "model_provider", "\"vibe-proxy\"");
             let text = match level {
@@ -1852,47 +2012,116 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         "opencode" => {
             let path = opencode_config(home);
             // 파일이 없거나 비었으면 빈 객체에서 시작한다
-            let text = match read_trimmed(&path) {
+            let text = match read_for_edit(&path)? {
                 t if t.trim().is_empty() => "{\n}\n".to_string(),
                 t => t,
             };
-            // 이미 적혀 있는 provider.vibe-proxy 를 읽는다 — 모델 목록은 통째로 새로 쓰지
+            // OpenCode v2.5+ 는 providers(복수) 를 읽는다 — 예전 vibe-proxy 가 쓴
+            // provider(단수) 블록은 무시되거나 providers 항목에 가려진다. 단수 블록에
+            // 쌓인 모델을 복수 항목으로 옮겨온 뒤(모양 변환 포함) 단수 키는 남기지
+            // 않는다 — 안 그러면 사용자가 여태 적용한 모델이 피커에서 사라진다.
+            // 블록이 있는데 읽지 못하면 멈춘다: 없는 것으로 치면 거기 쌓인 모델을 잃는다.
+            let read_block = |text: &str, root: &str| -> std::io::Result<Option<Map<String, Value>>> {
+                let unreadable = || invalid(format!("could not read {}.vibe-proxy in {} — fix it by hand, nothing was changed", root, path.display()));
+                let block = jsonc_get_object(text, &[root, "vibe-proxy"]).map_err(|_| unreadable())?;
+                // 객체여야 할 자리에 다른 값이 있으면 아래에서 빈 객체로 바뀌거나 패닉한다
+                let all_objects = |v: &Value| v.as_object().is_some_and(|m| m.values().all(Value::is_object));
+                let sound = block.as_ref().is_none_or(|b| {
+                    b.get("settings").is_none_or(Value::is_object) && b.get("models").is_none_or(all_objects)
+                });
+                if sound { Ok(block) } else { Err(unreadable()) }
+            };
+            let legacy = read_block(&text, "provider")?;
+            let text = if jsonc_find(&text, &["provider", "vibe-proxy"]).is_some() {
+                match jsonc_remove(&text, &["provider", "vibe-proxy"]) {
+                    Some(t) => t,
+                    None => text,
+                }
+            } else {
+                text
+            };
+            // 이미 적혀 있는 providers.vibe-proxy 를 읽는다 — 모델 목록은 통째로 새로 쓰지
             // 않고 누적한다(에이전트 내부 모델 피커에서 여러 모델을 고를 수 있게).
-            let mut provider = jsonc_get_object(&text, &["provider", "vibe-proxy"])
+            // 단수 블록이 있었으면 그 모델들도 여기로 합친다(새 스키마 모양으로).
+            let mut provider = read_block(&text, "providers")?
                 .unwrap_or_else(|| {
                     json!({
-                        "npm": "@ai-sdk/openai-compatible",
                         "name": "vibe-proxy (Mistral Vibe)",
                     })
                     .as_object()
                     .unwrap()
                     .clone()
                 });
-            provider["npm"] = json!("@ai-sdk/openai-compatible");
-            provider["name"] = json!("vibe-proxy (Mistral Vibe)");
-            let options = object_mut(&mut provider, "options");
-            options.insert("baseURL".into(), json!(agent_base(id, base)));
-            if let Some(k) = key {
-                options.insert("apiKey".into(), json!(k));
+            if let Some(legacy) = legacy {
+                let models = object_mut(&mut provider, "models");
+                for (id, entry) in legacy.get("models").and_then(Value::as_object).into_iter().flat_map(|m| m.iter()) {
+                    if !models.contains_key(id) {
+                        models.insert(id.clone(), oc_migrate_legacy_model(id, entry));
+                    }
+                }
             }
+            provider.insert("name".into(), json!("vibe-proxy (Mistral Vibe)"));
+            provider.insert("package".into(), json!("@opencode/ai/providers/openai-compatible"));
+            // settings.baseURL 은 OpenCode 가 읽는 키(Provider.Settings)다. 저장된 키가
+            // 있을 때만 apiKey 를 같이 써 둔다(BYOK 설치는 프록시가 키를 모르므로 사용자가
+            // env 목록으로 직접 공급하고, 이 파일에는 키가 안 남게 한다).
+            let settings = object_mut(&mut provider, "settings");
+            settings.insert("baseURL".into(), json!(agent_base(id, base)));
+            match key {
+                Some(k) => settings.insert("apiKey".into(), json!(k)),
+                None => settings.remove("apiKey"),
+            };
             let models = object_mut(&mut provider, "models");
             // OpenCode 모델 항목은 additionalProperties: false — 스키마의 키만 쓴다.
-            // reasoning 은 bool, 선택지는 variants(피커에 provider/model:variant 로 뜬다).
+            // reasoning 표현은 capabilities.reasoning{supported,effort}, 선택지는
+            // variants(배열, v2.5+ 형식)다.
             let entry = models.entry(model.to_string()).or_insert_with(|| json!({ "name": format!("{} (vibe-proxy)", model) }));
+            entry["type"] = json!("chat");
             if let Some(c) = s.model.context {
                 entry["limit"] = json!({ "context": c });
             }
-            entry["modalities"] = json!({ "input": if vision { vec!["text", "image"] } else { vec!["text"] }, "output": ["text"] });
-            if !levels.is_empty() {
-                entry["reasoning"] = json!(true);
-                let variants: Map<String, Value> = levels.iter().map(|l| (l.clone(), json!({ "reasoningEffort": l }))).collect();
-                entry["variants"] = Value::Object(variants);
+            // 캐시가 없거나 프로브가 확정되지 않은 상태(reapply_paused 등)에서는 이미 적힌
+            // 추론·이미지 입력을 지우지 않는다. 추론은 capability 와 variants 를 함께 남긴다 —
+            // 한쪽만 남으면 피커가 모순된다.
+            let known = entry.get("capabilities").cloned().unwrap_or(Value::Null);
+            let known_reasoning = known.get("reasoning").cloned();
+            let confirmed = s.model.probed && !s.model.retry;
+            let keep_reasoning = !confirmed && (levels.is_empty() || known_reasoning.is_some() || entry.get("variants").is_some());
+            let input = match s.model.vision {
+                Some(true) => json!(["text", "image"]),
+                Some(false) => json!(["text"]),
+                None => known.get("input").cloned().unwrap_or(json!(["text"])),
+            };
+            entry["capabilities"] = json!({
+                "tools": true,
+                "input": input,
+                "output": ["text"],
+                "temperature": true,
+            });
+            if keep_reasoning {
+                if let Some(r) = known_reasoning {
+                    entry["capabilities"]["reasoning"] = r;
+                }
+            } else if !levels.is_empty() {
+                entry["capabilities"]["reasoning"] = json!({ "supported": true, "effort": levels });
+                let variants: Vec<Value> = levels
+                    .iter()
+                    .map(|l| json!({ "id": l, "settings": { "reasoningEffort": l } }))
+                    .collect();
+                entry["variants"] = Value::Array(variants);
             }
-            entry.as_object_mut().unwrap().remove("options"); // 기본 effort 는 프록시가 넣는다
+            // 이전 적용이 남긴 옛 모양 키는 치운다. variants 는 프로브가 "reasoning 없음"을
+            // *확정*한 경우에만 지운다.
+            if let Some(o) = entry.as_object_mut() {
+                o.remove("options");
+                if levels.is_empty() && !keep_reasoning {
+                    o.remove("variants");
+                }
+            }
             let entry = serde_json::to_string_pretty(&provider).map_err(|e| invalid(format!("{}", e)))?;
             // 들여쓰기 4 로 다시 맞춘다(루트의 provider 객체 안)
             let entry = entry.lines().enumerate().map(|(n, l)| if n == 0 { l.to_string() } else { format!("  {}", l) }).collect::<Vec<_>>().join("\n");
-            let text = jsonc_set(&text, &["provider", "vibe-proxy"], &entry)
+            let text = jsonc_set(&text, &["providers", "vibe-proxy"], &entry)
                 .ok_or_else(|| invalid(format!("{} is not a JSON object — edit it by hand", path.display())))?;
             let text = jsonc_set(&text, &["model"], &format!("\"vibe-proxy/{}\"", model))
                 .ok_or_else(|| invalid("could not set the default model".into()))?;
@@ -1935,7 +2164,7 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         }
         "goose" => {
             let k = need_key("Goose")?;
-            let text = read_trimmed(&goose_config(home));
+            let text = read_for_edit(&goose_config(home))?;
             let text = yaml_set_top(&text, "GOOSE_PROVIDER", "openai");
             let text = yaml_set_top(&text, "GOOSE_MODEL", model);
             let text = yaml_set_nested(&text, "openai", "OPENAI_HOST", &agent_base(id, base), true);
@@ -1944,7 +2173,7 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
         }
         "hermes" => {
             let k = need_key("Hermes")?;
-            let text = read_trimmed(&hermes_config(home));
+            let text = read_for_edit(&hermes_config(home))?;
             let text = yaml_set_nested(&text, "model", "default", model, true);
             let text = yaml_set_nested(&text, "model", "model", model, false); // 옛 키 이름
             let text = yaml_set_nested(&text, "model", "provider", "custom", true);
@@ -1989,7 +2218,7 @@ fn apply_agent(home: &Path, id: &str, s: &Setup) -> std::io::Result<Vec<Written>
             let effort = level.map(|l| if l == "none" { "off" } else { l });
             let mut out = Vec::new();
             for p in patches {
-                let text = read_trimmed(&p);
+                let text = read_for_edit(&p)?;
                 // 블록에 이미 등록된 모델은 유지(같은 id 면 새 것으로 바꾼다) — 누적
                 let mut entries = dsh_existing_models(&text);
                 entries.retain(|e| !e.starts_with(&format!("          - id: {}\n", model)));
@@ -2393,7 +2622,7 @@ fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::i
             out.push(write_json_backup(&openclaw_config(home), &obj)?);
         }
         "codex" => {
-            let mut text = read_trimmed(&codex_config(home));
+            let mut text = read_for_edit(&codex_config(home))?;
             for (k, v) in previous {
                 text = match str_of(v) {
                     Some(s) => toml_set_top(&text, k, &format!("\"{}\"", s)),
@@ -2404,7 +2633,7 @@ fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::i
         }
         "opencode" => {
             let path = opencode_config(home);
-            let mut text = read_trimmed(&path);
+            let mut text = read_for_edit(&path)?;
             for (k, v) in previous {
                 text = match str_of(v) {
                     Some(s) => jsonc_set(&text, &[k], &format!("\"{}\"", s)).ok_or_else(|| invalid(format!("{} is not a JSON object", path.display())))?,
@@ -2414,7 +2643,7 @@ fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::i
             out.push(write_text_backup(&path, &text)?);
         }
         "goose" => {
-            let mut text = read_trimmed(&goose_config(home));
+            let mut text = read_for_edit(&goose_config(home))?;
             for (k, v) in previous {
                 text = match str_of(v) {
                     Some(s) => yaml_set_top(&text, k, &s),
@@ -2424,7 +2653,7 @@ fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::i
             out.push(write_text_backup(&goose_config(home), &text)?);
         }
         "hermes" => {
-            let mut text = read_trimmed(&hermes_config(home));
+            let mut text = read_for_edit(&hermes_config(home))?;
             for (k, v) in previous {
                 let (_, sub) = k.split_once('.').unwrap();
                 text = match str_of(v) {
@@ -2440,7 +2669,7 @@ fn restore_agent(home: &Path, id: &str, previous: &Map<String, Value>) -> std::i
                 if !p.exists() {
                     continue;
                 }
-                let text = read_trimmed(&p);
+                let text = read_for_edit(&p)?;
                 let get = |k: &str| v.get(k).and_then(Value::as_str);
                 let text = dsh_set_default(&text, get("provider"), get("model"), get("reasoningEffort"))
                     .ok_or_else(|| invalid(format!("unexpected layout in {}", p.display())))?;
@@ -2580,11 +2809,14 @@ struct ModelInfo {
     id: String,
     name: String,
     context: Option<u64>,
-    vision: bool,
+    /// 이미지 입력 여부. 메타데이터가 알려주지 않으면 None.
+    vision: Option<bool>,
     /// 지원하는 reasoning_effort(정규 순서). 추론 없는 모델은 빈 벡터.
     reasoning: Vec<String>,
     /// 프로브 완료 여부(빈 벡터가 "아직 안 해봄"인지 "없음"인지 구분)
     probed: bool,
+    /// 확정된 집합이 있지만 마지막 재프로브가 답을 못 받았다 — 다음 실행에서 다시 시도한다.
+    retry: bool,
     /// 사용자가 고른 기본 effort — /claude·/codex 라우트가 요청에 넣는다.
     effort: Option<String>,
 }
@@ -2597,6 +2829,7 @@ impl ModelInfo {
             "vision": self.vision,
             "reasoning": self.reasoning,
             "probed": self.probed,
+            "retry": self.retry,
             "effort": self.effort,
         })
     }
@@ -2606,9 +2839,10 @@ impl ModelInfo {
             id: id.to_string(),
             name: vstr(v, "name").unwrap_or(id).to_string(),
             context: v.get("context").and_then(Value::as_u64),
-            vision: v.get("vision").and_then(Value::as_bool).unwrap_or(false),
+            vision: v.get("vision").and_then(Value::as_bool),
             reasoning: v.get("reasoning").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             probed: v.get("probed").and_then(Value::as_bool).unwrap_or(false),
+            retry: v.get("retry").and_then(Value::as_bool).unwrap_or(false),
             effort: vstr(v, "effort").map(str::to_string),
         }
     }
@@ -2640,8 +2874,9 @@ fn save_model_cache(fetched_at: u64, models: &std::collections::BTreeMap<String,
     write_private(&model_cache_path(), text.as_bytes())
 }
 
-/// /v1/models 본문 → ModelInfo 목록(effort 는 아직 비어 있음). completion_chatfalse
-/// 인 모델(임베딩·음성·OCR)은 이름과 무관하게 뺀다.
+/// /v1/models 본문 → ModelInfo 목록(effort 는 아직 비어 있음). capabilities.
+/// completion_chat 값을 직접 알려주는 모델은 그 값대로 뺀다(false = 임베딩·음성·
+/// OCR 등 비대화). 알려주지 않는 항목만 이름 규칙으로 판단한다.
 fn parse_model_info(body: &[u8]) -> Vec<ModelInfo> {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -2652,15 +2887,23 @@ fn parse_model_info(body: &[u8]) -> Vec<ModelInfo> {
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter(|m| m.get("capabilities").and_then(|c| c.get("completion_chat")).and_then(Value::as_bool) != Some(false))
-                .filter(|m| vstr(m, "id").map(|id| !is_non_chat_model(id)).unwrap_or(false))
+                // id 없는 항목은 어디에도 적용할 수 없으므로 건너뛴다
+                .filter(|m| vstr(m, "id").is_some_and(|id| !id.is_empty()))
+                // completion_chat 을 직접 알려주는 모델은 그 값을 따른다 — voxtral-small 처럼
+                // 이름이 음성 계열이라도 대화가 된다고 선언하면 목록에 남는다. 알려주지
+                // 않는(false 포함) 항목만 이름 규칙(embed·tts 등)으로 판단한다.
+                .filter(|m| match m.get("capabilities").and_then(|c| c.get("completion_chat")).and_then(Value::as_bool) {
+                    Some(chat) => chat,
+                    None => vstr(m, "id").map(|id| !is_non_chat_model(id)).unwrap_or(false),
+                })
                 .map(|m| ModelInfo {
                     id: vstr(m, "id").unwrap_or("").to_string(),
                     name: vstr(m, "name").unwrap_or("").to_string(),
                     context: m.get("max_context_length").and_then(Value::as_u64),
-                    vision: m.get("capabilities").and_then(|c| c.get("vision")).and_then(Value::as_bool).unwrap_or(false),
+                    vision: m.get("capabilities").and_then(|c| c.get("vision")).and_then(Value::as_bool),
                     reasoning: Vec::new(),
                     probed: false,
+                    retry: false,
                     effort: None,
                 })
                 .collect()
@@ -2677,60 +2920,90 @@ fn now_secs() -> u64 {
 
 /// 400 메시지에서 지원 effort 집합을 꺼낸다. 두 가지 형식이 있다:
 /// `[<ReasoningEffort.high: 'high'>, …]`, `(…'none'…)`, `['low', 'high', 'max']`.
-/// 요청값 'xhigh' 는 메시지에 같이 들어 있어 제외한다(xhigh 를 지원하는 모델은 200 이므로).
-fn parse_efforts(text: &str) -> Vec<String> {
+/// 요청값(exclude)도 메시지에 같이 인용되어 있어 제외한다 — 그 값을 지원하는 모델은 200 이 오므로.
+fn parse_efforts(text: &str, exclude: &str) -> Vec<String> {
     EFFORT_ORDER
         .iter()
-        .filter(|l| **l != "xhigh" && text.contains(&format!("'{}'", l)))
+        .filter(|l| **l != exclude && text.contains(&format!("'{}'", l)))
         .map(|l| l.to_string())
         .collect()
 }
 
+/// 프로브 한 번의 답: 받아들였거나, 거부하며 지원 집합을 알려줬거나(추론이 없으면 빈 집합).
+enum Probe {
+    Accepted,
+    Rejected(Vec<String>),
+}
+
 /// 모델 하나를 프로브: 지원하지 않을 가능성이 높은 xhigh 를 보내면 검증 단계(400)에서
-/// 지원 집합을 알려준다 — 추론 전이라 토큰이 들지 않는다. 200 이면 xhigh 지원 → 전부 지원으로 본다.
-/// reasoning 이 없는 모델은 "not enabled" 메시지 → 빈 벡터.
-fn probe_reasoning(base: &str, key: Option<&str>, model: &str) -> Vec<String> {
-    let body = format!(
-        "{{\"model\":\"{}\",\"reasoning_effort\":\"xhigh\",\"max_tokens\":1,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
-        model
-    );
-    let path = "/v1/chat/completions";
-    let (status, resp) = match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
-        Ok(r) => r,
-        Err(_) => match key {
-            Some(k) => {
-                let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
-                match http_request("POST", &format!("{}{}", upstream.trim_end_matches('/'), path), Some(body.as_bytes()), Some(k)) {
-                    Ok(r) => r,
-                    Err(_) => return Vec::new(),
+/// 지원 집합을 알려준다 — 추론 전이라 토큰이 들지 않는다. 200 이면 xhigh 지원 → max 도
+/// 확인해 전부 지원으로 본다. reasoning 이 없는 모델은 "not enabled" 메시지 → 빈 벡터.
+/// 유효한 답은 200 과, reasoning_effort 의 집합이나 "not enabled" 를 담은 400 뿐이다. 다른 상태(BYOK 의
+/// 401 등)나 추론과 무관한 400(모델 오류 등)을 답으로 삼으면 빈 집합이 7일 캐시된다.
+/// 로컬이 답을 못 주면 키로 업스트림에 묻고, 양쪽 다 못 주면 Err 다.
+/// 반환값: Ok((집합, 확정 여부)) 또는 Err(확정 실패). 확정 여부가 false 면 집합이 부분적
+/// 이라는 뜻(예: xhigh 만 확인) — 이번 실행에는 쓰되 캐시에는 probed 로 남기지 않고
+/// 다음 실행에서 다시 시도한다.
+fn probe_reasoning(base: &str, key: Option<&str>, model: &str) -> Result<(Vec<String>, bool), ()> {
+    let request = |url: &str, effort: &str, key: Option<&str>| {
+        let body = format!(
+            "{{\"model\":\"{}\",\"reasoning_effort\":\"{}\",\"max_tokens\":1,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
+            model, effort
+        );
+        match http_request("POST", &format!("{}/v1/chat/completions", url), Some(body.as_bytes()), key) {
+            Ok((200, _)) => Some(Probe::Accepted),
+            Ok((400, b)) => {
+                let text = String::from_utf8_lossy(&b);
+                if !text.contains("reasoning_effort") {
+                    return None;
                 }
+                let set = parse_efforts(&text, effort);
+                (!set.is_empty() || text.contains("not enabled")).then_some(Probe::Rejected(set))
             }
-            None => return Vec::new(),
-        },
+            _ => None,
+        }
     };
-    if status != 200 {
-        return parse_efforts(&String::from_utf8_lossy(&resp));
-    }
-    // xhigh 를 받는 모델: 최상단 max 까지 받으면 전부 지원으로 보고, 아니면 그 400 에서 집합을 읽는다
-    let body = body.replace("\"xhigh\"", "\"max\"");
-    match http_request("POST", &format!("{}{}", base.trim_end_matches('/'), path), Some(body.as_bytes()), None) {
-        Ok((200, _)) => EFFORT_ORDER.iter().map(|s| s.to_string()).collect(),
-        Ok((_, resp)) => parse_efforts(&String::from_utf8_lossy(&resp)),
-        Err(_) => vec!["xhigh".to_string()],
+    let base = base.trim_end_matches('/');
+    let ask = |effort: &str| {
+        request(base, effort, key).or_else(|| {
+            let k = key?;
+            let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
+            let upstream = upstream.trim_end_matches('/');
+            // base 가 업스트림이면 이미 물었다 — 같은 요청을 되풀이하지 않는다
+            if upstream == base { None } else { request(upstream, effort, Some(k)) }
+        })
+    };
+    match ask("xhigh").ok_or(())? {
+        Probe::Rejected(set) => Ok((set, true)),
+        // xhigh 를 받는 모델: 최상단 max 까지 받으면 전부 지원, 아니면 그 400 에서 집합을 읽는다.
+        // max 확인이 실패하거나 그 집합에 방금 받아들인 xhigh 가 없으면(모순) xhigh 만 부분
+        // 사실로 남긴다(확정 아님).
+        Probe::Accepted => match ask("max") {
+            Some(Probe::Accepted) => Ok((EFFORT_ORDER.iter().map(|s| s.to_string()).collect(), true)),
+            Some(Probe::Rejected(set)) if set.iter().any(|l| l == "xhigh") => Ok((set, true)),
+            _ => Ok((vec!["xhigh".to_string()], false)),
+        },
     }
 }
 
 /// 아직 프로브하지 않은(또는 오래된) 모델을 8개씩 병렬로 프로브한다.
+/// 확정 실패(없는 키 등)는 캐시에 저장하지 않는다 — 잘못된 빈 집합이 7일 남지 않게.
+/// 부분 확정(xhigh 만 확인)도 probed=false 로 남겨 다음 실행에서 다시 프로브한다.
 fn probe_models(base: &str, key: Option<&str>, models: &mut [ModelInfo]) {
     for chunk in models.chunks_mut(8) {
         let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
-        let results: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<(Vec<String>, bool), ()>> = std::thread::scope(|scope| {
             let handles: Vec<_> = ids.iter().map(|id| scope.spawn(|| probe_reasoning(base, key, id))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            handles.into_iter().map(|h| h.join().unwrap_or(Err(()) )).collect()
         });
         for (m, r) in chunk.iter_mut().zip(results) {
-            m.reasoning = r;
-            m.probed = true;
+            match r {
+                Ok((levels, confirmed)) => {
+                    m.reasoning = levels;
+                    m.probed = confirmed;
+                }
+                Err(()) => {} // 다음 실행에서 다시 시도한다
+            }
         }
     }
 }
@@ -2738,34 +3011,58 @@ fn probe_models(base: &str, key: Option<&str>, models: &mut [ModelInfo]) {
 const MODEL_CACHE_TTL: u64 = 7 * 86400;
 
 /// 모델 목록 + 캐시: /v1/models 메타데이터와 합치고, 새 모델이거나 7일 지났으면 프로브.
-/// refresh 면 무조건 다시 프로브.
+/// refresh 면 무조건 다시 프로브. fetched_at 은 전체를 다시 프로브할 때만 옮긴다 — 매번
+/// 옮기면 자주 실행하는 사용자에게는 7일 갱신이 영영 오지 않는다.
 fn ensure_model_cache(base: &str, key: Option<&str>, refresh: bool, on_probe: &mut dyn FnMut(usize)) -> Result<Vec<ModelInfo>, String> {
-    let body = match http_get_auth(&format!("{}/v1/models", base.trim_end_matches('/')), None) {
-        Ok((200, b)) => b,
-        Ok((status, _)) => return Err(format!("local proxy answered HTTP {} for /v1/models", status)),
-        Err(_) => match key {
+    // 로컬 프록시는 저장된 키가 없으면(VIBE_PROXY_KEY_FILE=/dev/null 등의 BYOK 설치)
+    // 401 로 거부한다 — 키가 있으면 요청에 직접 붙인다. 어떤 실패든(연결 오류·401·
+    // 그 외 상태·빈 목록이나 못 읽는 본문의 200) 키가 있으면 업스트림에서 직접 받는다.
+    let local = http_get_auth(&format!("{}/v1/models", base.trim_end_matches('/')), key)
+        .map(|(status, b)| (status, if status == 200 { parse_model_info(&b) } else { Vec::new() }));
+    let local_answer = |status: u16| match status {
+        200 => "local proxy returned no usable model list".to_string(),
+        s => format!("local proxy answered HTTP {} for /v1/models", s),
+    };
+    // 목록을 준 쪽에 프로브도 보낸다 — 로컬 포트의 다른 서비스가 프로브에 200 을 답하면
+    // 모든 레벨을 지원한다고 잘못 확정된다.
+    let (mut models, probe_base) = match local {
+        Ok((200, m)) if !m.is_empty() => (m, base.to_string()),
+        local => match key {
             Some(k) => {
                 let upstream = std::env::var("VIBE_PROXY_UPSTREAM").unwrap_or_else(|_| "https://api.mistral.ai".into());
                 match http_get_auth(&format!("{}/v1/models", upstream.trim_end_matches('/')), Some(k)) {
-                    Ok((200, b)) => b,
-                    Ok((status, _)) => return Err(format!("upstream answered HTTP {} for /v1/models", status)),
-                    Err(e) => return Err(format!("vibe-proxy is not running and the upstream is unreachable: {}", e)),
+                    Ok((200, b)) => (parse_model_info(&b), upstream),
+                    Ok((status, _)) => {
+                        return Err(match local {
+                            Ok((ls, _)) => format!("{} and the upstream answered HTTP {}", local_answer(ls), status),
+                            Err(e) => format!("upstream answered HTTP {} for /v1/models (local proxy unreachable: {})", status, e),
+                        })
+                    }
+                    Err(e) => {
+                        return Err(match local {
+                            Ok((ls, _)) => format!("{} and the upstream is unreachable: {}", local_answer(ls), e),
+                            Err(_) => format!("vibe-proxy is not running and the upstream is unreachable: {}", e),
+                        })
+                    }
                 }
             }
-            None => return Err("vibe-proxy is not running (vibe-proxy on) and there is no stored key (vibe-proxy login)".into()),
+            None => return Err(match local {
+                Ok((status, _)) => format!("{} and there is no stored key (vibe-proxy login)", local_answer(status)),
+                Err(_) => "vibe-proxy is not running (vibe-proxy on) and there is no stored key (vibe-proxy login)".into(),
+            }),
         },
     };
-    let mut models = parse_model_info(&body);
     if models.is_empty() {
         return Err("the model list is empty".into());
     }
     let cache = load_model_cache();
     let now = now_secs();
-    let stale = refresh || cache.as_ref().map(|c| now.saturating_sub(c.0) > MODEL_CACHE_TTL).unwrap_or(true);
+    // 전체를 다시 프로브할 때가 아니면 캐시의 fetched_at 을 그대로 쓴다
+    let kept_date = cache.as_ref().map(|c| c.0).filter(|t| !refresh && now.saturating_sub(*t) <= MODEL_CACHE_TTL);
     let mut fresh: Vec<ModelInfo> = Vec::new();
     for m in &mut models {
         match cache.as_ref().and_then(|c| c.1.get(&m.id)) {
-            Some(c) if !stale && c.probed => {
+            Some(c) if kept_date.is_some() && c.probed && !c.retry => {
                 m.reasoning = c.reasoning.clone();
                 m.probed = true;
                 m.effort = c.effort.clone();
@@ -2776,26 +3073,30 @@ fn ensure_model_cache(base: &str, key: Option<&str>, refresh: bool, on_probe: &m
     // 새 것만 프로브하고 다시 합친다
     if !fresh.is_empty() {
         on_probe(fresh.len());
-        probe_models(base, key, &mut fresh);
+        probe_models(&probe_base, key, &mut fresh);
     }
     let by_id: std::collections::BTreeMap<String, ModelInfo> = fresh.into_iter().map(|m| (m.id.clone(), m)).collect();
     for m in models.iter_mut() {
-        if let Some(f) = by_id.get(&m.id) {
-            m.reasoning = f.reasoning.clone();
+        let Some(f) = by_id.get(&m.id) else { continue };
+        let previous = cache.as_ref().and_then(|c| c.1.get(&m.id));
+        let effort = previous.and_then(|c| c.effort.clone());
+        if f.probed {
             m.probed = true;
-        }
-        // 다시 프로브한 모델이라도 사용자가 고른 기본 effort 는 남긴다
-        if m.effort.is_none() {
-            let previous = cache.as_ref().and_then(|c| c.1.get(&m.id)).and_then(|c| c.effort.clone());
-            if let Some(e) = previous {
-                if m.reasoning.iter().any(|l| *l == e) {
-                    m.effort = Some(e);
-                }
-            }
+            // 다시 프로브한 모델이라도 사용자가 고른 기본 effort 는 지원하는 한 남긴다
+            m.reasoning = f.reasoning.clone();
+            m.effort = effort.filter(|e| m.reasoning.contains(e));
+        } else {
+            // 실패했거나 절반만 답한 프로브: 확정된 집합("없음" 포함)이 캐시에 있으면 그대로
+            // 두고 재시도만 표시한다. 없으면 절반 답이라도 쓰고 probed=false 로 남긴다.
+            // 어느 쪽이든 effort 는 남고 다음 실행에서 다시 프로브된다.
+            m.probed = previous.is_some_and(|c| c.probed);
+            m.retry = m.probed;
+            m.reasoning = previous.filter(|c| c.probed || f.reasoning.is_empty()).unwrap_or(f).reasoning.clone();
+            m.effort = effort;
         }
     }
     let map: std::collections::BTreeMap<String, ModelInfo> = models.iter().map(|m| (m.id.clone(), m.clone())).collect();
-    save_model_cache(now, &map).map_err(|e| format!("could not write {}: {}", model_cache_path().display(), e))?;
+    save_model_cache(kept_date.unwrap_or(now), &map).map_err(|e| format!("could not write {}: {}", model_cache_path().display(), e))?;
     Ok(models)
 }
 
@@ -3231,7 +3532,7 @@ fn provider_list(home: &Path, base: &str) {
         );
     }
     println!();
-    let key = load_key();
+    let key = provider_key();
     match fetch_models(&base, key.as_deref()) {
         Ok(models) => {
             let line: Vec<String> = models
@@ -3255,7 +3556,7 @@ fn provider_list(home: &Path, base: &str) {
 
 /// 메뉴: 에이전트 목록 → 모델 목록(타이핑으로 필터) → 적용. q/Esc/Ctrl-C 로 나간다.
 fn provider_tui(home: &Path, base: &str, refresh: bool) {
-    let key = load_key();
+    let key = provider_key();
     let mut screen = Screen { drawn: 0 };
     // 새 모델이면 reasoning 집합을 프로브한다 — 몇 초 걸리니 먼저 한 줄 보여준다
     let models = match ensure_model_cache(&base, key.as_deref(), refresh, &mut |n| {
@@ -3371,7 +3672,7 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
                         // 모델을 고르면 level 화면 없이 바로 적용한다 — 모델 목록에는
                         // 모든 reasoning level 이 variants 로 들어가 에이전트 안에서 고를 수 있다.
                         let i = list[*sel];
-                        let note = apply_and_note(home, &rows, *agent, &models[i], None, &base, key.as_deref());
+                        let note = apply_and_note(home, &rows, *agent, &models[i], None, &base);
                         view = View::Agents { sel: *agent, note: Some(note) };
                     }
                     _ => {}
@@ -3384,7 +3685,7 @@ fn provider_tui(home: &Path, base: &str, refresh: bool) {
     provider_list(home, &base);
 }
 
-/// 적용하고 화면에 보여줄 메모를 만든다. id 는 사용하지 않지만 시그니처 통일을 위해 둔다.
+/// 적용하고 화면에 보여줄 메모를 만든다.
 #[allow(clippy::needless_pass_by_value)]
 fn apply_and_note(
     home: &Path,
@@ -3393,10 +3694,11 @@ fn apply_and_note(
     model: &ModelInfo,
     level: Option<&str>,
     base: &str,
-    key: Option<&str>,
 ) -> (usize, bool, Vec<String>) {
     let (id, _, _, _) = rows[agent];
-    let setup = Setup { model, level, base, key };
+    // embed 되는 키는 저장된 키만 — provider_key 의 환경변수 폴백은 목록·프로브용
+    let stored = load_key();
+    let setup = Setup { model, level, base, key: stored.as_deref() };
     match apply_tracked(home, id, &setup) {
         Ok(written) => {
             let mut d = vec![format!(
@@ -3424,7 +3726,7 @@ fn apply_and_note(
 fn cmd_provider(args: &[String]) {
     let home = home_dir();
     let base = provider_base_url(args);
-    let key = load_key();
+    let key = provider_key();
     match args.first().map(String::as_str) {
         None if tty::is_tty() => provider_tui(&home, &base, false),
         Some("list") | None => provider_list(&home, &base),
@@ -3487,7 +3789,7 @@ fn cmd_provider(args: &[String]) {
                     std::process::exit(2);
                 }
             }
-            match apply_tracked(&home, id, &Setup { model: info, level, base: &base, key: key.as_deref() }) {
+            match apply_tracked(&home, id, &Setup { model: info, level, base: &base, key: load_key().as_deref() }) {
                 Ok(written) => {
                     println!(
                         "✓ {} → {}{}",
@@ -3755,7 +4057,7 @@ static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::O
 fn connect_upstream(upstream: &str) -> std::io::Result<Box<dyn ReadWrite>> {
     let (scheme, host_port) = upstream
         .split_once("://")
-        .map(|(s, r)| (s.to_string(), r.to_string()))
+        .map(|(s, r)| (s.to_ascii_lowercase(), r.to_string()))
         .unwrap_or(("https".into(), upstream.to_string()));
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
@@ -5824,9 +6126,10 @@ mod provider_tests {
             id: id.to_string(),
             name: id.to_string(),
             context: Some(1048576),
-            vision: true,
+            vision: Some(true),
             reasoning: vec!["none".into(), "low".into(), "high".into()],
             probed: true,
+            retry: false,
             effort: None,
         }
     }
@@ -5839,31 +6142,265 @@ mod provider_tests {
         Setup { model, level, base, key }
     }
 
+    /// 테스트 동안 환경변수를 바꿨다가 Drop 에서 원래값으로 돌린다(패닉으로 다른 테스트로
+    /// 새는 것도 막는다). 전역 락을 잡아 EnvVar 를 쓰는 테스트끼리 직렬화한다 —
+    /// VIBE_PROXY_UPSTREAM 등을 병렬로 바꾸면 서로의 스텁을 건드린다. 같은 스레드에서
+    /// 이미 락을 잡고 있으면(depth > 0) 다시 잡지 않는다 — 중첩 set 이 교착하지 않게.
+    struct EnvVar {
+        name: &'static str,
+        saved: Option<String>,
+        lock: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    thread_local! {
+        static ENV_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = if ENV_DEPTH.with(|d| d.get()) == 0 {
+                Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            ENV_DEPTH.with(|d| d.set(d.get() + 1));
+            let saved = std::env::var(name).ok();
+            std::env::set_var(name, value);
+            Self { name, saved, lock }
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match self.saved.take() {
+                Some(v) => std::env::set_var(self.name, v),
+                None => std::env::remove_var(self.name),
+            }
+            ENV_DEPTH.with(|d| d.set(d.get() - 1));
+            // lock 필드는 Drop 본문 뒤에 풀린다 — depth 가 먼저 0 이 되고 락이 나중에 열린다
+        }
+    }
+
+    /// 아주 작은 HTTP 스텁: script 순서대로 한 연결씩 (상태코드, 헤더, 본문) 으로 답한다.
+    /// 받은 요청 헤더 원문을 그대로 돌려준다(프로브가 키를 실었는지, 리다이렉트가 키를
+    /// 넘겼는지 확인용). 기다리던 요청이 10초 안에 오지 않으면 패닉한다 — join 이 끝없이
+    /// 멈추는 대신 테스트가 실패한다. 헤더 값의 {port} 는 이 스텁의 포트로 바뀐다.
+    fn stub_http(script: Vec<(u16, Vec<(String, String)>, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let addr = format!("http://127.0.0.1:{}", port);
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            for (n, (status, headers, body)) in script.iter().enumerate() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut s = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "stub: request {} of {} never came", n + 1, script.len());
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("stub accept: {}", e),
+                    }
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    match s.read(&mut b).unwrap() {
+                        0 => break,
+                        _ => {
+                            buf.push(b[0]);
+                            if buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let cl: usize = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; cl];
+                if cl > 0 {
+                    s.read_exact(&mut rest).unwrap();
+                }
+                let extra = headers.iter().map(|(k, v)| format!("{}: {}\r\n", k, v.replace("{port}", &port))).collect::<String>();
+                let resp = format!(
+                    "HTTP/1.1 {} stub\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    extra,
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+                heads.push(head);
+            }
+            heads
+        });
+        (addr, handle)
+    }
+
     #[test]
     fn models_are_filtered_and_ranked() {
         let body = br#"{"data":[{"id":"voxtral-small-latest","capabilities":{"completion_chat":true}},{"id":"mistral-small-latest","capabilities":{"completion_chat":true},"max_context_length":200000},
             {"id":"mistral-embed","capabilities":{"completion_chat":false}},{"id":"weird-name","capabilities":{"completion_chat":false}},
             {"id":"mistral-medium-latest","capabilities":{"completion_chat":true,"vision":true},"name":"Mistral Medium"},
             {"id":"mistral-large-4-0","capabilities":{"completion_chat":true}},{"id":"codestral-latest","capabilities":{"completion_chat":true}},
-            {"id":"zai-glm-5-3","capabilities":{"completion_chat":true}},{"id":"mistral-small-latest","capabilities":{"completion_chat":true}}]}"#;
+            {"id":"voxtral-mini-tts-latest","capabilities":{"completion_chat":false}},{"id":"zai-glm-5-3","capabilities":{"completion_chat":true}},
+            {"id":"zai-glm-5-3","capabilities":{"completion_chat":true}},{"id":"mistral-small-latest","capabilities":{"completion_chat":true}},
+            {"id":"plain-chat-no-caps"},{"id":"voxtral-mini-tts-plain"},{"capabilities":{"completion_chat":true}}]}"#;
         let m = parse_model_info(body);
         assert_eq!(
             m.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
-            ["mistral-large-4-0", "mistral-medium-latest", "mistral-small-latest", "codestral-latest", "zai-glm-5-3"]
+            ["mistral-large-4-0", "mistral-medium-latest", "mistral-small-latest", "codestral-latest", "zai-glm-5-3", "plain-chat-no-caps", "voxtral-small-latest"]
         );
-        assert_eq!((m[1].name.as_str(), m[1].context, m[1].vision), ("Mistral Medium", None, true));
+        // completion_chat 이 true 라고 직접 알려주는 voxtral-small 은 이름과 무관하게 남는다.
+        // 같은 id 가 두 번 있으면 하나로 합쳐지고, false 로 알려주는 voxtral-mini-tts 는 빠진다.
+        // capabilities 가 없으면 이름 규칙으로 판단한다 — chat 이름은 남고 tts 이름은 빠진다.
+        // id 없는 항목은 completion_chat 이 true 여도 목록에 넣지 않는다.
+        assert_eq!((m[1].name.as_str(), m[1].context, m[1].vision), ("Mistral Medium", None, Some(true)));
         assert_eq!(m[2].context, Some(200000));
-        assert!(m.iter().all(|x| !x.probed && x.reasoning.is_empty()));
+        assert!(m.iter().all(|x| !x.id.is_empty() && !x.probed && x.reasoning.is_empty()));
         assert!(parse_model_info(b"garbage").is_empty());
     }
 
     #[test]
     fn efforts_are_parsed_from_probe_messages() {
-        assert_eq!(parse_efforts("reasoning_effort xhigh is not supported for this model, supported values: [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.none: 'none'>]"), ["none", "low", "high"]);
-        assert_eq!(parse_efforts("reasoning_effort='xhigh' is not supported for this model. Must be one of (<ReasoningEffort.none: 'none'>, <ReasoningEffort.high: 'high'>)"), ["none", "high"]);
-        assert_eq!(parse_efforts("reasoning_effort 'xhigh' is not supported for this model; supported values: ['low', 'high', 'max']"), ["low", "high", "max"]);
-        assert!(parse_efforts("reasoning_effort is not enabled for this model").is_empty());
-        assert!(parse_efforts("Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'").len() == 6); // 전체 enum(필터 없이)도 정규 순서
+        assert_eq!(parse_efforts("reasoning_effort xhigh is not supported for this model, supported values: [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.none: 'none'>]", "xhigh"), ["none", "low", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort='xhigh' is not supported for this model. Must be one of (<ReasoningEffort.none: 'none'>, <ReasoningEffort.high: 'high'>)", "xhigh"), ["none", "high"]);
+        assert_eq!(parse_efforts("reasoning_effort 'xhigh' is not supported for this model; supported values: ['low', 'high', 'max']", "xhigh"), ["low", "high", "max"]);
+        assert!(parse_efforts("reasoning_effort is not enabled for this model", "xhigh").is_empty());
+        assert!(parse_efforts("Input should be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'", "xhigh").len() == 6); // 전체 enum(필터 없이)도 정규 순서
+        // probe 2(max) 의 400 메시지에는 max 가 인용되어 있고 xhigh 는 지원 집합에 있다
+        assert_eq!(
+            parse_efforts("reasoning_effort 'max' is not supported for this model, supported values: ['low', 'high', 'xhigh']", "max"),
+            ["low", "high", "xhigh"]
+        );
+    }
+
+    /// 로컬 프록시가 프로브 요청을 401 로 거부하고 업스트림도 500 이면 — 프로브 답으로
+    /// 쓸 수 없는 상태 — 확정 실패(Err)다. 500 본문을 지원 집합으로 캐시하면 안 된다.
+    #[test]
+    fn probe_returns_err_when_upstream_answers_a_non_probe_status() {
+        let (base, _h) = stub_http(vec![(401, Vec::new(), String::new())]);
+        let (up, _h2) = stub_http(vec![(500, Vec::new(), String::from("server exploded"))]);
+        let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+        assert_eq!(probe_reasoning(&base, Some("k"), "mistral-large-4-0"), Err(()));
+    }
+
+    /// 추론과 무관한 400(모델 오류 등)은 "추론 없음"의 근거가 아니다. "not enabled" 만 그렇다.
+    #[test]
+    fn unrelated_400_is_not_a_probe_answer() {
+        let unrelated = "{\"message\":\"Invalid model: m\",\"code\":\"1500\"}";
+        let none = "{\"message\":\"reasoning_effort is not enabled for this model\",\"code\":\"3051\"}";
+        for (script, want) in [
+            (vec![reply(400, unrelated)], Err(())),
+            (vec![reply(400, "Invalid model: 'high'")], Err(())),
+            (vec![reply(400, "Chat completion is not enabled for this model")], Err(())),
+            (vec![reply(400, none)], Ok((Vec::new(), true))),
+            (vec![reply(200, "{}"), reply(400, unrelated)], Ok((vec!["xhigh".to_string()], false))),
+            // xhigh 를 받은 뒤 xhigh 가 빠진 집합이나 "not enabled" 는 모순이다 — 확정하지 않는다
+            (vec![reply(200, "{}"), reply(400, none)], Ok((vec!["xhigh".to_string()], false))),
+            (vec![reply(200, "{}"), reply(400, "reasoning_effort 'max' is not supported, supported values: ['low', 'high']")], Ok((vec!["xhigh".to_string()], false))),
+        ] {
+            let (base, h) = stub_http(script);
+            assert_eq!(probe_reasoning(&base, None, "m"), want);
+            h.join().unwrap();
+        }
+    }
+
+    /// 업스트림에 직접 프로브할 때 실패한 요청을 같은 곳에 되풀이하지 않는다.
+    #[test]
+    fn direct_upstream_probe_is_not_repeated() {
+        // 되풀이하면 두 번째 답이 쓰여 Ok 가 된다 — 쓰이지 않아야 하므로 join 하지 않는다
+        let (up, _h) = stub_http(vec![reply(500, "boom"), reply(400, "reasoning_effort: supported values: ['low']")]);
+        let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+        assert_eq!(probe_reasoning(&format!("{}/", up), Some("k"), "mistral-large-4-0"), Err(()));
+    }
+
+    /// BYOK 로컬(401) → 업스트림 200(xhigh 허용) → 업스트림 400(max 불가, 집합 안내).
+    /// 두 번째 400 은 유효한 프로브 답이므로 그 집합이 결과다(확정).
+    #[test]
+    fn probe_falls_back_to_upstream_on_byok_401() {
+        let (base, _h) = stub_http(vec![(401, Vec::new(), String::new()), (401, Vec::new(), String::new())]);
+        let (up, h) = stub_http(vec![
+            (200, Vec::new(), String::from("{\"choices\":[{}]}")),
+            (400, Vec::new(), String::from("reasoning_effort 'max' is not supported for this model, supported values: ['low', 'high', 'xhigh']")),
+        ]);
+        let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+        assert_eq!(
+            probe_reasoning(&base, Some("k"), "mistral-large-4-0"),
+            Ok((vec!["low".into(), "high".into(), "xhigh".into()], true))
+        );
+        let heads = h.join().unwrap();
+        assert!(heads[0].contains("Authorization: Bearer k"), "probe carries the key upstream: {}", heads[0]);
+    }
+
+    /// probe 2( max )에서 로컬·업스트림 모두 답을 못 주면, probe 1 이 확인한 xhigh 는
+    /// 부분 지식으로 남는다(확정 아님) — 다음 실행에서 다시 프로브한다.
+    #[test]
+    fn probe2_failure_keeps_confirmed_xhigh() {
+        // probe 1: 200(xhigh 허용), probe 2: 500(오류 본문) → 부분 집합, 비확정
+        let (base, h) = stub_http(vec![
+            (200, Vec::new(), String::from("{\"choices\":[{}]}")),
+            (500, Vec::new(), String::from("server exploded")),
+        ]);
+        let (up, hu) = stub_http(vec![(500, Vec::new(), String::from("upstream exploded"))]);
+        let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+        assert_eq!(
+            probe_reasoning(&base, Some("k"), "mistral-large-4-0"),
+            Ok((vec!["xhigh".into()], false))
+        );
+        drop(h.join().unwrap());
+        let ups = hu.join().unwrap();
+        assert_eq!(ups.len(), 1, "probe 2 must fall back to upstream: {:?}", ups);
+        assert!(ups[0].contains("Authorization: Bearer k"), "upstream retry carries the key: {}", ups[0]);
+    }
+
+    /// 3xx 리다이렉트가 다른 오리진(호스트)을 가리키면 Authorization 헤더를 실어 보내지
+    /// 않는다 — 같은 오리진이면 그대로 둔다.
+    #[test]
+    fn redirect_to_another_origin_drops_the_bearer() {
+        let (other, h) = stub_http(vec![(200, Vec::new(), String::from("ok"))]);
+        let (base, h2) = stub_http(vec![(302, vec![("Location".into(), other.clone())], String::from("found"))]);
+        let (status, body) = http_get_auth(&base, Some("k")).unwrap();
+        assert_eq!((status, body), (200, b"ok".to_vec()));
+        let heads = h2.join().unwrap();
+        assert!(heads[0].contains("Authorization: Bearer k"), "first hop keeps the header: {}", heads[0]);
+        let cross = h.join().unwrap();
+        assert!(!cross[0].to_ascii_lowercase().contains("authorization"), "cross-origin redirect must not carry the key: {}", cross[0]);
+    }
+
+    /// 같은 오리진 리다이렉트는 표기 차(대소문자, 생략된 기본 포트)만 있어도 Authorization
+    /// 을 유지한다 — 정규화 비교가 없으면 정상 흐름이 401 로 끊긴다. 대문자 스킴
+    /// (HTTP://)도 평문 연결로 받아야 두 번째 요청이 도착한다.
+    /// 스텁 하나가 302 → 200 순서로 답한다(같은 오리진).
+    #[test]
+    fn redirect_within_the_same_origin_keeps_the_bearer() {
+        let (base, handle) = stub_http(vec![
+            (302, vec![("Location".into(), "HTTP://127.0.0.1:{port}/x".into())], String::from("found")),
+            (200, Vec::new(), String::from("ok")),
+        ]);
+        let (status, body) = http_get_auth(&base, Some("k")).unwrap();
+        assert_eq!((status, body), (200, b"ok".to_vec()));
+        let heads = handle.join().unwrap();
+        assert_eq!(heads.len(), 2, "both hops must happen: {:?}", heads);
+        for head in &heads {
+            assert!(head.contains("Authorization: Bearer k"), "same-origin hop keeps the header: {}", head);
+        }
+        // 정규화 비교 자체도 직접 확인한다 — 생략 포트/대소문자/다른 포트
+        assert!(same_origin("https://Example.com", "https://example.com:443"));
+        assert!(same_origin("http://h:8080/x", "http://h:8080/y"));
+        assert!(!same_origin("http://h:8080", "http://h:9090"));
+        assert!(!same_origin("http://h", "https://h"));
     }
 
     #[test]
@@ -6016,7 +6553,7 @@ mod provider_tests {
             std::fs::create_dir_all(home.join(".codex")).unwrap();
             std::fs::write(codex_config(&home), "# head\nmodel = \"gpt-5.5\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n").unwrap();
             std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
-            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {\n    \"zai\": { \"models\": {}, },\n  },\n}\n").unwrap();
+            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {\n    \"zai\": { \"models\": {}, },\n    \"vibe-proxy\": { \"models\": { \"mistral-large-4-0\": { \"name\": \"legacy\" } } },\n  },\n}\n").unwrap();
             std::fs::create_dir_all(agent_dir(&home, "pi")).unwrap();
             std::fs::write(pi_models(&home), "{\"providers\": {\"nanogpt\": {\"baseUrl\": \"https://n\", \"models\": []}}}\n").unwrap();
             std::fs::write(pi_settings(&home), "{\"theme\": \"dark\"}\n").unwrap();
@@ -6076,7 +6613,12 @@ mod provider_tests {
             assert!(codex.contains("[model_providers.vibe-proxy]\nname = \"vibe-proxy (Mistral Vibe)\"\nbase_url = \"http://127.0.0.1:8788/codex/v1\"\nwire_api = \"responses\"\n"));
             let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
             assert!(oc.contains("// c") && oc.contains("\"zai\": { \"models\": {}, },"));
-            assert_eq!(jsonc_get_string(&oc, &["provider", "vibe-proxy", "options", "baseURL"]).as_deref(), Some("http://127.0.0.1:8788/openai/v1"));
+            assert_eq!(jsonc_get_string(&oc, &["providers", "vibe-proxy", "settings", "baseURL"]).as_deref(), Some("http://127.0.0.1:8788/openai/v1"));
+            assert_eq!(jsonc_get_string(&oc, &["providers", "vibe-proxy", "settings", "apiKey"]).as_deref(), Some("k:1")); // 저장된 키가 있을 때만
+            assert!(jsonc_find(&oc, &["provider", "vibe-proxy"]).is_none(), "legacy block migrated away");
+            // 옛 단수 블록의 누적 모델(mistral-large-4-0)이 providers 항목에 남는다
+            // (같은 id 를 새로 적용했으므로 새 내용으로 덮였다 — 누적 규칙 그대로)
+            assert!(jsonc_find(&oc, &["providers", "vibe-proxy", "models", "mistral-large-4-0"]).is_some());
             let pm: Value = serde_json::from_slice(&std::fs::read(pi_models(&home)).unwrap()).unwrap();
             assert!(pm["providers"]["nanogpt"]["baseUrl"] == "https://n");
             assert_eq!(pm["providers"]["vibe-proxy"]["baseUrl"], "http://127.0.0.1:8788/openai/v1");
@@ -6119,7 +6661,8 @@ mod provider_tests {
             assert_eq!(toml_get_top(&std::fs::read_to_string(codex_config(&home)).unwrap(), "model_provider").as_deref(), Some("vibe-proxy"));
             apply_agent(&home, "opencode", &setup(&info("mistral-small-latest"), base, None, None)).unwrap(); // 키 없어도 됨(프록시가 넣음)
             let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
-            assert!(oc.contains("\"vibe-proxy/mistral-small-latest\"") && !oc.contains("apiKey"));
+            assert!(oc.contains("\"vibe-proxy/mistral-small-latest\""));
+            assert!(jsonc_find(&oc, &["providers", "vibe-proxy", "settings", "apiKey"]).is_none(), "no stored key → no apiKey in settings: {}", oc);
             // dsh: llm-pi-ai 패치가 있는 프로파일이 없으면 안내 메시지
             let e = apply_agent(&home, "dsh", &setup(&info("m"), base, None, None)).err().unwrap();
             assert!(e.to_string().contains("no DSH profile"));
@@ -6128,6 +6671,391 @@ mod provider_tests {
             apply_agent(&home, "dsh", &setup(&info("mistral-small-latest"), base, None, None)).unwrap();
             assert_eq!(agent_status(&home, "dsh", base).as_deref(), Some("mistral-small-latest"));
             assert!(apply_agent(&home, "nope", &setup(&info("m"), base, None, None)).is_err());
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 옛 단수 provider 블록의 누적 모델은 새 복수 항목으로 옮겨진다(모양 변환 포함).
+    /// 적용하는 모델과 다른 id 로 — 같은 id 면 새 적용이 덮어써서 옮겨짐을 못 본다.
+    #[test]
+    fn opencode_legacy_models_migrate_with_shape_conversion() {
+        let home = tmp_home("legacy-migrate");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
+            // 단수 블록에는 old-model 이, 적용하는 모델은 mistral-medium-latest — 서로 다르다
+            std::fs::write(opencode_config(&home), "{\n  \"model\": \"zai/glm\",\n  \"provider\": {\n    \"vibe-proxy\": { \"models\": { \"bare\": { \"reasoning\": true }, \"old-model\": { \"name\": \"old-model (vibe-proxy)\", \"reasoning\": true, \"variants\": { \"low\": { \"reasoningEffort\": \"low\" }, \"high\": { \"reasoningEffort\": \"high\" } }, \"limit\": { \"context\": 131072 }, \"modalities\": { \"input\": [\"text\", \"image\"], \"output\": [\"text\"] } } } },\n  },\n}\n").unwrap();
+            apply_agent(&home, "opencode", &setup(&info("mistral-medium-latest"), base, Some("k:1"), None)).unwrap();
+            let raw = ocj_raw(&home);
+            assert!(jsonc_find(&raw, &["provider", "vibe-proxy"]).is_none(), "singular block removed");
+            let get = |m: &str| {
+                jsonc_find(&raw, &["providers", "vibe-proxy", "models", m])
+                    .and_then(|x| serde_json::from_slice::<Value>(raw.as_bytes()[x.value_start..x.value_end].as_ref()).ok())
+                    .unwrap()
+            };
+            // 두 모델 모두 남는다 — 적용한 것과 옮겨온 것
+            let applied = get("mistral-medium-latest");
+            assert!(applied["variants"].is_array());
+            let migrated = get("old-model");
+            assert_eq!(migrated["type"], "chat");
+            assert_eq!(migrated["name"], "old-model (vibe-proxy)");
+            assert_eq!(migrated["capabilities"]["reasoning"]["supported"], true);
+            let efforts: Vec<&str> = migrated["capabilities"]["reasoning"]["effort"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(efforts, ["low", "high"]);
+            let vids: Vec<&str> = migrated["variants"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+            assert_eq!(vids, ["low", "high"]);
+            assert_eq!(migrated["variants"][1]["settings"]["reasoningEffort"], "high");
+            assert_eq!(migrated["capabilities"]["input"], json!(["text", "image"]));
+            assert_eq!(migrated["limit"]["context"], 131072);
+            // variants 없이 reasoning 만 켠 모델도 표시가 남는다
+            assert_eq!(get("bare")["capabilities"]["reasoning"], json!({ "supported": true }));
+            // 옛 모양 필드는 남지 않는다 — 스키마가 additionalProperties: false
+            assert!(migrated.get("modalities").is_none());
+            assert!(migrated.get("reasoning").is_none() || migrated["reasoning"].is_object());
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// reasoning 없는 모델을 다시 적용하면 variants·reasoning 이 남지 않는다 — 업스트림
+    /// 기본을 쓰게 두어야 한다. 새 내용이 capabilities 만 덮어써서 옛 variants 가
+    /// 남으면 피커가 사라진 레벨을 계속 보여준다.
+    #[test]
+    fn opencode_reapply_without_levels_drops_stale_variants() {
+        let home = tmp_home("reapply");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            apply_agent(&home, "opencode", &setup(&info("mistral-large-4-0"), base, Some("k:1"), None)).unwrap();
+            // reasoning 집합이 비어 있는 모델로 다시 적용(같은 id)
+            let plain = ModelInfo { reasoning: Vec::new(), ..info("mistral-large-4-0") };
+            apply_agent(&home, "opencode", &setup(&plain, base, Some("k:1"), None)).unwrap();
+            let raw = ocj_raw(&home);
+            let entry = jsonc_find(&raw, &["providers", "vibe-proxy", "models", "mistral-large-4-0"])
+                .and_then(|m| serde_json::from_slice::<Value>(raw.as_bytes()[m.value_start..m.value_end].as_ref()).ok())
+                .unwrap();
+            assert!(entry.get("variants").is_none(), "stale variants must be removed: {}", raw);
+            assert!(entry["capabilities"].get("reasoning").is_none(), "no reasoning capability: {}", raw);
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 프로브가 확정 실패하면(로컬·업스트림 모두 답을 못 주면) 캐시에 probed 로 남지
+    /// 않는다 — 다음 실행에서 다시 시도한다. 병합 지점이 무조건 true 로 덮으면 빈 집합이
+    /// 7일 캐시된다.
+    #[test]
+    fn failed_probe_is_not_cached_as_probed() {
+        let home = tmp_home("probe-cache");
+        // with_xdg 를 먼저 잡고 그 안에서 EnvVar 를 쓴다(다른 with_xdg 테스트와
+        // 락 순서를 같게 해 교착하지 않게).
+        with_xdg(&home, || {
+            // /v1/models 는 정상(로컬 200), 프로브는 로컬·업스트림 모두 실패
+            let models_body = String::from(
+                "{\"data\":[{\"id\":\"mistral-large-4-0\",\"capabilities\":{\"completion_chat\":true},\"max_context_length\":1000}]}",
+            );
+            let (base, h) = stub_http(vec![
+                (200, Vec::new(), models_body),
+                (500, Vec::new(), String::from("boom")),
+            ]);
+            let (up, hu) = stub_http(vec![(500, Vec::new(), String::from("boom"))]);
+            let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+            let models = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap();
+            h.join().unwrap();
+            hu.join().unwrap();
+            assert_eq!(models.len(), 1);
+            assert!(!models[0].probed, "failed probe must stay unprobed in the result");
+            assert!(models[0].reasoning.is_empty());
+            // 캐시 파일에도 probed 로 남으면 안 된다
+            let saved = load_model_cache().expect("cache written");
+            let m = saved.1.get("mistral-large-4-0").expect("model in cache");
+            assert!(!m.probed, "cache must not persist a failed probe as probed: {:?}", m.to_json());
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    const ONE_MODEL: &str = "{\"data\":[{\"id\":\"mistral-large-4-0\",\"capabilities\":{\"completion_chat\":true},\"max_context_length\":1000}]}";
+
+    fn reply(status: u16, body: &str) -> (u16, Vec<(String, String)>, String) {
+        (status, Vec::new(), body.to_string())
+    }
+
+    /// 캐시에 모델 하나를 fetched_at 과 함께 심는다.
+    fn seed_cache(fetched_at: u64, m: ModelInfo) {
+        save_model_cache(fetched_at, &std::iter::once((m.id.clone(), m)).collect()).unwrap();
+    }
+
+    /// 재프로브가 실패하거나 절반만 답하면 캐시의 집합과 기본 effort 가 남고, 다음 실행이
+    /// 다시 프로브한다. 절반 답은 캐시에 아무것도 없을 때만 쓰인다.
+    #[test]
+    fn unconfirmed_reprobe_keeps_cached_levels_and_retries() {
+        let failed = vec![reply(500, "boom")];
+        let half = vec![reply(200, "{}"), reply(500, "boom")];
+        for (tag, probes) in [("failed", failed), ("half", half.clone())] {
+            let home = tmp_home(tag);
+            with_xdg(&home, || {
+                seed_cache(1, ModelInfo { effort: Some("high".into()), ..info("mistral-large-4-0") });
+                let (base, h) = stub_http([vec![reply(200, ONE_MODEL)], probes].concat());
+                let (up, hu) = stub_http(vec![reply(500, "boom")]);
+                let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+                let shown = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap().remove(0);
+                h.join().unwrap();
+                hu.join().unwrap();
+                let saved = load_model_cache().unwrap().1.remove("mistral-large-4-0").unwrap();
+                for m in [&shown, &saved] {
+                    assert_eq!(m.reasoning, ["none", "low", "high"], "{}: cached levels stay", tag);
+                    assert_eq!(m.effort.as_deref(), Some("high"), "{}: default effort stays", tag);
+                    assert!(m.probed && m.retry, "{}: marked for another try", tag);
+                }
+                // 다음 실행: 캐시는 방금 갱신됐지만 이 모델은 다시 프로브된다
+                let (base, h) = stub_http(vec![reply(200, ONE_MODEL), reply(400, "reasoning_effort: supported values: ['low', 'high', 'max']")]);
+                let m = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap().remove(0);
+                h.join().unwrap();
+                assert_eq!((m.reasoning.join(" ").as_str(), m.probed, m.effort.as_deref()), ("low high max", true, Some("high")));
+                std::fs::remove_dir_all(&home).ok();
+            });
+        }
+        // "추론 없음"으로 확정된 모델도 같다: 실패 뒤의 절반 답이 확정된 빈 집합을 덮지 않는다
+        let home = tmp_home("confirmed-none");
+        with_xdg(&home, || {
+            seed_cache(1, ModelInfo { reasoning: Vec::new(), ..info("mistral-large-4-0") });
+            for probes in [vec![reply(500, "boom")], half.clone()] {
+                let (base, h) = stub_http([vec![reply(200, ONE_MODEL)], probes].concat());
+                let (up, hu) = stub_http(vec![reply(500, "boom")]);
+                let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+                let m = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap().remove(0);
+                h.join().unwrap();
+                hu.join().unwrap();
+                assert!(m.reasoning.is_empty() && m.probed && m.retry, "{:?}", m);
+            }
+            std::fs::remove_dir_all(&home).ok();
+        });
+        let home = tmp_home("half-uncached");
+        with_xdg(&home, || {
+            let (base, h) = stub_http([vec![reply(200, ONE_MODEL)], half].concat());
+            let (up, hu) = stub_http(vec![reply(500, "boom")]);
+            let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+            let m = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap().remove(0);
+            h.join().unwrap();
+            hu.join().unwrap();
+            assert_eq!((m.reasoning.join(" ").as_str(), m.probed), ("xhigh", false));
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 캐시 날짜는 전체를 다시 프로브할 때만 움직인다 — 평소 실행이 날짜를 갱신하면 매주
+    /// 쓰는 사용자의 캐시는 7일을 넘기지 못해 영영 다시 프로브되지 않는다.
+    #[test]
+    fn cache_date_moves_only_on_a_full_refresh() {
+        let home = tmp_home("cache-date");
+        with_xdg(&home, || {
+            let day = 86400;
+            let supported = "reasoning_effort: supported values: ['low', 'high']";
+            // 캐시에 든 모델만 있을 때와 새 모델을 프로브할 때 모두 날짜는 그대로다
+            for (cached, script) in [
+                ("mistral-large-4-0", vec![reply(200, ONE_MODEL)]),
+                ("another-model", vec![reply(200, ONE_MODEL), reply(400, supported)]),
+            ] {
+                let seeded = now_secs() - 6 * day;
+                seed_cache(seeded, info(cached));
+                let (base, h) = stub_http(script);
+                ensure_model_cache(&base, None, false, &mut |_| {}).unwrap();
+                h.join().unwrap();
+                assert_eq!(load_model_cache().unwrap().0, seeded, "a normal run keeps the date");
+            }
+            // 7일이 지났거나 refresh 면 전부 다시 프로브하고 날짜를 옮긴다
+            for (age, refresh) in [(8 * day, false), (day, true)] {
+                let start = now_secs();
+                seed_cache(start - age, info("mistral-large-4-0"));
+                let (base, h) = stub_http(vec![reply(200, ONE_MODEL), reply(400, supported)]);
+                let m = ensure_model_cache(&base, None, refresh, &mut |_| {}).unwrap().remove(0);
+                h.join().unwrap();
+                assert_eq!(m.reasoning, ["low", "high"]);
+                assert!(load_model_cache().unwrap().0 >= start, "a full refresh moves the date");
+            }
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 로컬이 200 이어도 목록이 비었거나 읽을 수 없으면(같은 포트의 다른 서비스 등) 키로
+    /// 업스트림에 직접 묻는다. 키가 없으면 이유를 밝힌 오류다.
+    #[test]
+    fn unusable_local_model_list_falls_back_to_upstream() {
+        let home = tmp_home("empty-list");
+        with_xdg(&home, || {
+            for bad in ["{\"data\":[]}", "<html>hello</html>"] {
+                std::fs::remove_file(model_cache_path()).ok();
+                // 다른 서비스라면 프로브에도 200 을 답한다. 그 답을 믿으면 모든 레벨이 확정되므로
+                // 프로브도 업스트림이 받아야 한다 — 남은 로컬 답은 쓰이지 않아 join 하지 않는다.
+                let (base, _h) = stub_http(vec![reply(200, bad), reply(200, bad), reply(200, bad)]);
+                let (up, hu) = stub_http(vec![reply(200, ONE_MODEL), reply(400, "reasoning_effort: supported values: ['low', 'high']")]);
+                let _up = EnvVar::set("VIBE_PROXY_UPSTREAM", &up);
+                let models = ensure_model_cache(&base, Some("k"), false, &mut |_| {}).unwrap();
+                assert_eq!((models[0].id.as_str(), models[0].reasoning.join(" ").as_str()), ("mistral-large-4-0", "low high"), "{}", bad);
+                assert!(hu.join().unwrap().iter().all(|head| head.contains("Authorization: Bearer k")));
+
+                let (base, _h) = stub_http(vec![reply(200, bad)]);
+                let err = ensure_model_cache(&base, None, false, &mut |_| {}).unwrap_err();
+                assert!(err.contains("no usable model list") && err.contains("no stored key"), "{}", err);
+            }
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    #[test]
+    fn jsonc_parse_drops_only_comments_and_trailing_commas() {
+        let text = "{ // c\n \"a\": [1, /* x */ 2,], \"s\": \"// no, }\", \"n\": {\"k\": true, /* y */ }, }";
+        assert_eq!(jsonc_parse(text), Some(json!({ "a": [1, 2], "s": "// no, }", "n": { "k": true } })));
+        for bad in ["[,]", "[1,,]", "{\"a\":,}", "[1 /* */ 2]", "{\"a\": 1", "{\"a\": \"x\\"] {
+            assert!(jsonc_parse(bad).is_none(), "{}", bad);
+        }
+    }
+
+    /// 기존 vibe-proxy 블록 안에 주석이나 뒤쉼표가 있어도 쌓인 모델이 남는다(옛 단수·새 복수).
+    #[test]
+    fn opencode_keeps_models_from_commented_blocks() {
+        for (root, old) in [
+            ("provider", "\"old\": { \"name\": \"Old\", \"limit\": { \"context\": 7, }, },"),
+            ("providers", "\"old\": { \"name\": \"Old\", \"type\": \"chat\", \"limit\": { \"context\": 7, }, },"),
+        ] {
+            let home = tmp_home("commented");
+            with_xdg(&home, || {
+                std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
+                let before = format!("{{\n  \"{}\": {{\n    \"vibe-proxy\": {{\n      // mine\n      \"models\": {{ /* kept */ {} }},\n    }},\n  }},\n}}\n", root, old);
+                std::fs::write(opencode_config(&home), &before).unwrap();
+                apply_agent(&home, "opencode", &setup(&info("mistral-large-4-0"), "http://127.0.0.1:8788", None, None)).unwrap();
+                let models = jsonc_get_object(&ocj_raw(&home), &["providers", "vibe-proxy", "models"]).unwrap().unwrap();
+                assert_eq!(models.len(), 2, "{}: {:?}", root, models);
+                assert_eq!((&models["old"]["name"], &models["old"]["limit"]["context"]), (&json!("Old"), &json!(7)));
+                std::fs::remove_dir_all(&home).ok();
+            });
+        }
+    }
+
+    /// 있는데 읽지 못하는 블록은 "없음"이 아니다 — 오류로 멈추고 파일을 그대로 둔다.
+    #[test]
+    fn opencode_refuses_an_unreadable_block() {
+        for root in ["provider", "providers"] {
+            for block in [
+                "{ \"models\": { \"old\": {} \"x\": {} } }",
+                "{ \"models\" {} }",
+                "{ \"models\": [\"old\"] }",
+                "{ \"models\": { \"mistral-large-4-0\": [] } }",
+                "{ \"settings\": \"x\" }",
+                "[]",
+            ] {
+                let home = tmp_home("unreadable");
+                with_xdg(&home, || {
+                    std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
+                    let before = format!("{{\n  \"{}\": {{ \"vibe-proxy\": {} }}\n}}\n", root, block);
+                    std::fs::write(opencode_config(&home), &before).unwrap();
+                    let res = apply_agent(&home, "opencode", &setup(&info("mistral-large-4-0"), "http://127.0.0.1:8788", None, None));
+                    let err = res.err().unwrap_or_else(|| panic!("{} {} must be refused", root, block)).to_string();
+                    assert!(err.contains(&format!("{}.vibe-proxy", root)), "{}", err);
+                    assert_eq!(ocj_raw(&home), before);
+                    assert_eq!(backups(&home), 0);
+                    std::fs::remove_dir_all(&home).ok();
+                });
+            }
+        }
+    }
+
+    /// 텍스트로 읽지 못하는 설정 파일은 빈 파일이 아니다 — 적용도 되돌리기도 오류로 멈추고
+    /// 파일을 그대로 둔다.
+    #[test]
+    fn unreadable_config_files_are_never_overwritten() {
+        let home = tmp_home("bad-utf8");
+        with_xdg(&home, || {
+            let dsh = home.join(".dsh/profiles/web/cordis.patch.yml");
+            let previous = |id: &str| match id {
+                "dsh" => json!({ dsh.display().to_string(): { "provider": "x" } }),
+                "hermes" => json!({ "model.default": null }),
+                _ => json!({ selection_keys(id)[0]: null }),
+            };
+            for (id, path) in [
+                ("opencode", opencode_config(&home)),
+                ("codex", codex_config(&home)),
+                ("goose", goose_config(&home)),
+                ("hermes", hermes_config(&home)),
+                ("dsh", dsh.clone()),
+            ] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let before = b"# llm-pi-ai \xff\n".to_vec();
+                std::fs::write(&path, &before).unwrap();
+                if id != "dsh" {
+                    // dsh 는 읽을 수 있는 프로필만 대상으로 고른다
+                    assert!(apply_agent(&home, id, &setup(&info("mistral-large-4-0"), "http://127.0.0.1:8788", Some("k:1"), None)).is_err(), "{}", id);
+                }
+                assert!(restore_agent(&home, id, previous(id).as_object().unwrap()).is_err(), "{}", id);
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{}", id);
+            }
+            assert_eq!(backups(&home), 0);
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 캐시가 없어 메타데이터를 모르는 채로 다시 적용(vibe-proxy on)하거나 절반만 확인한
+    /// 집합으로 적용해도, 이미 적힌 추론 레벨·이미지 입력·컨텍스트는 그대로다.
+    #[test]
+    fn opencode_reapply_with_unknown_metadata_keeps_the_entry() {
+        let home = tmp_home("unknown-meta");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            apply_agent(&home, "opencode", &setup(&info("mistral-large-4-0"), base, None, None)).unwrap();
+            let before = ocj_raw(&home);
+            let unknown = ModelInfo { id: "mistral-large-4-0".into(), ..ModelInfo::default() };
+            let half = ModelInfo { reasoning: vec!["xhigh".into()], ..unknown.clone() };
+            // "추론 없음"이 확정됐지만 마지막 재확인이 실패한 상태
+            let stale = ModelInfo { probed: true, retry: true, ..unknown.clone() };
+            for m in [&unknown, &half, &stale] {
+                apply_agent(&home, "opencode", &setup(m, base, None, None)).unwrap();
+                assert_eq!(ocj_raw(&home), before);
+            }
+            // 직접 적은 variants 는 추론 표시가 없어도 남는다(새 배열 형식·옛 map 형식)
+            let mine = json!([{ "id": "careful", "settings": { "reasoningEffort": "high", "temperature": 0.2 } }, { "id": "cool", "settings": { "temperature": 0 } }]);
+            for (root, variants) in [("providers", mine.clone()), ("provider", json!({ "careful": { "reasoningEffort": "high", "temperature": 0.2 }, "cool": { "temperature": 0 } }))] {
+                for m in [&unknown, &half, &stale] {
+                    std::fs::write(opencode_config(&home), json!({ root: { "vibe-proxy": { "models": { "mistral-large-4-0": { "variants": variants } } } } }).to_string()).unwrap();
+                    apply_agent(&home, "opencode", &setup(m, base, None, None)).unwrap();
+                    let models = jsonc_get_object(&ocj_raw(&home), &["providers", "vibe-proxy", "models"]).unwrap().unwrap();
+                    assert_eq!(models["mistral-large-4-0"]["variants"], mine, "{}", root);
+                }
+            }
+            std::fs::remove_dir_all(&home).ok();
+        });
+    }
+
+    /// 환경변수에서 온 키(MISTRAL_VIBE_API_KEY·VIBE_PROXY_KEY)는
+    /// 목록·프로브에만 쓰인다 — 에이전트 설정 파일에 키로 embed 되지 않는다
+    /// (embed 는 저장된 키만). pi 처럼 키가 필수인 에이전트는 env 키만으로는
+    /// 적용이 실패해야 한다.
+    #[test]
+    fn env_key_lists_but_never_embeds() {
+        let home = tmp_home("env-key");
+        let base = "http://127.0.0.1:8788";
+        with_xdg(&home, || {
+            let _kf = EnvVar::set("VIBE_PROXY_KEY_FILE", "/dev/null");
+            let _env = EnvVar::set("MISTRAL_VIBE_API_KEY", "k-env");
+            // 우선순위 주장 전에 상위 변수를 확실히 비운다 — 실행 셸이 값을 export 했어도
+            // 테스트는 같게 돌아야 한다
+            let _outer = EnvVar::set("VIBE_PROXY_KEY", "");
+            assert!(load_key().is_none(), "stored key must stay unset in BYOK");
+            assert_eq!(provider_key().as_deref(), Some("k-env"), "env key resolves for listing/probe");
+            // VIBE_PROXY_KEY 가 우선한다 — 빈 값은 "없음"으로 취급해 폴백으로 넘어간다
+            {
+                let _vpk = EnvVar::set("VIBE_PROXY_KEY", "  ");
+                assert_eq!(provider_key().as_deref(), Some("k-env"), "empty VIBE_PROXY_KEY falls through");
+            }
+            {
+                let _vpk = EnvVar::set("VIBE_PROXY_KEY", "k-vpk");
+                assert_eq!(provider_key().as_deref(), Some("k-vpk"), "VIBE_PROXY_KEY wins");
+            }
+            // TUI 의 실제 적용 경로(apply_and_note)도 저장된 키만 embed 한다
+            let rows: Vec<(&'static str, &'static str, bool, Option<String>)> = vec![("opencode", "OpenCode", true, None)];
+            let (_, ok, _) = apply_and_note(&home, &rows, 0, &info("mistral-large-4-0"), None, base);
+            assert!(ok, "opencode applies without any stored key");
+            let oc = std::fs::read_to_string(opencode_config(&home)).unwrap();
+            assert!(!oc.contains("k-env"), "env key must not be embedded: {}", oc);
+            assert!(jsonc_find(&oc, &["providers", "vibe-proxy", "settings", "apiKey"]).is_none(), "{}", oc);
+            // pi 는 설정에 키가 필요하다 — env 폴백 키로는 embed 되지 않으므로 실패
+            assert!(apply_agent(&home, "pi", &setup(&info("mistral-large-4-0"), base, load_key().as_deref(), None)).is_err());
             std::fs::remove_dir_all(&home).ok();
         });
     }
@@ -6147,12 +7075,13 @@ mod provider_tests {
                 apply_agent(&home, id, &setup(&m, base, Some("k:1"), Some("high"))).unwrap_or_else(|e| panic!("{}: {}", id, e));
             }
             let oc_raw = ocj_raw(&home);
-            assert!(oc_raw.contains("\"variants\": {") && oc_raw.contains("\"high\": {") && oc_raw.contains("\"reasoningEffort\": \"high\""));
-            assert!(oc_raw.contains("\"reasoning\": true") && !oc_raw.contains("capabilities"));
+            // v2.5+ 형식: variants 는 {id, settings} 배열, reasoning 은 capabilities.reasoning
+            assert!(oc_raw.contains("\"variants\": [") && oc_raw.contains("\"id\": \"high\"") && oc_raw.contains("\"reasoningEffort\": \"high\""));
+            assert!(oc_raw.contains("\"reasoning\": {") && oc_raw.contains("\"supported\": true") && !oc_raw.contains("\"reasoning\": true"));
             assert!(oc_raw.contains("\"limit\": {") && oc_raw.contains("\"context\": 1048576"));
-            assert!(oc_raw.contains("\"modalities\": {") && oc_raw.contains("\"image\""));
+            assert!(oc_raw.contains("\"capabilities\": {") && oc_raw.contains("\"image\""));
             // 모델 entry 에 options(굳은 기본 effort)를 남기지 않는다 — variants 로 충분
-            let ocj: Value = jsonc_find(&oc_raw, &["provider", "vibe-proxy", "models", "mistral-large-4-0"])
+            let ocj: Value = jsonc_find(&oc_raw, &["providers", "vibe-proxy", "models", "mistral-large-4-0"])
                 .and_then(|m| serde_json::from_slice::<Value>(oc_raw.as_bytes()[m.value_start..m.value_end].as_ref()).ok())
                 .unwrap();
             assert!(ocj.get("options").is_none(), "{}", oc_raw);
@@ -6197,18 +7126,19 @@ mod provider_tests {
             apply_agent(&home, "opencode", &setup(&b, base, Some("k:1"), None)).unwrap();
             let raw = ocj_raw(&home);
             let get = |m: &str| {
-                jsonc_find(&raw, &["provider", "vibe-proxy", "models", m])
+                jsonc_find(&raw, &["providers", "vibe-proxy", "models", m])
                     .and_then(|x| serde_json::from_slice::<Value>(raw.as_bytes()[x.value_start..x.value_end].as_ref()).ok())
                     .unwrap()
             };
             // 둘 다 남는다
             assert!(get("mistral-large-4-0").get("variants").is_some());
             assert!(get("mistral-medium-latest").get("variants").is_some());
-            // variants 는 각 모델이 받는 level 전부
-            let va = get("mistral-large-4-0")["variants"].as_object().unwrap().clone();
-            assert_eq!(va.keys().map(String::as_str).collect::<Vec<_>>(), ["none", "low", "high"]);
-            let vb = get("mistral-medium-latest")["variants"].as_object().unwrap().clone();
-            assert_eq!(vb.keys().map(String::as_str).collect::<Vec<_>>(), ["none", "high"]);
+            // variants 는 각 모델이 받는 level 전부(배열 순서)
+            let ids = |m: &str| {
+                get(m)["variants"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            };
+            assert_eq!(ids("mistral-large-4-0"), ["none", "low", "high"]);
+            assert_eq!(ids("mistral-medium-latest"), ["none", "high"]);
             // 기본 모델은 마지막에 고른 것
             assert_eq!(jsonc_get_string(&raw, &["model"]).as_deref(), Some("vibe-proxy/mistral-medium-latest"));
             // 이미 적힌 모델은 같은 내용으로 다시 써도 백업이 늘지 않는다(멱등)
@@ -6326,7 +7256,7 @@ mod provider_tests {
             std::fs::create_dir_all(home.join(".codex")).unwrap();
             std::fs::write(codex_config(&home), "model = \"gpt-5.5\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n").unwrap();
             std::fs::create_dir_all(agent_dir(&home, "opencode")).unwrap();
-            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {},\n}\n").unwrap();
+            std::fs::write(opencode_config(&home), "{\n  // c\n  \"model\": \"zai/glm\",\n  \"provider\": {\n    \"vibe-proxy\": { \"models\": { \"mistral-large-4-0\": { \"name\": \"legacy\", \"reasoning\": true, \"variants\": { \"low\": { \"reasoningEffort\": \"low\" }, \"high\": { \"reasoningEffort\": \"high\" } }, \"limit\": { \"context\": 1048576 }, \"modalities\": { \"input\": [\"text\", \"image\"], \"output\": [\"text\"] } } } },\n  },\n}\n").unwrap();
             std::fs::create_dir_all(agent_dir(&home, "pi")).unwrap();
             std::fs::write(pi_models(&home), "{\"providers\": {}}\n").unwrap();
             std::fs::write(pi_settings(&home), "{\"theme\": \"dark\"}\n").unwrap();
@@ -6385,6 +7315,7 @@ mod provider_tests {
             let oc = read_trimmed(&opencode_config(&home));
             assert_eq!(jsonc_get_string(&oc, &["model"]).as_deref(), Some("zai/glm"));
             assert!(oc.contains("// c") && oc.contains("\"vibe-proxy\""));
+            assert!(jsonc_find(&oc, &["provider", "vibe-proxy"]).is_none(), "legacy block stays migrated after restore");
             let ps: Value = serde_json::from_slice(&std::fs::read(pi_settings(&home)).unwrap()).unwrap();
             assert!(ps.get("defaultProvider").is_none() && ps.get("defaultModel").is_none());
             assert_eq!(ps["theme"], "dark");
@@ -6481,6 +7412,25 @@ mod provider_tests {
         assert!(r.contains("\"z\": { \"q\": 1, }\n}"), "{:?}", r);
         assert!(jsonc_remove(&r, &["nope"]).is_none());
         assert_eq!(jsonc_remove("{\"a\":1}", &["a"]).unwrap(), "{}");
+        // 마지막 멤버를 지울 때 쉼표와 멤버 사이의 주석은 앞 형제의 것이므로 남는다
+        let t = "{\n  \"zai\": {}, /* keep */\n  \"last\": true\n}\n";
+        let r = jsonc_remove(t, &["last"]).unwrap();
+        assert_eq!(r, "{\n  \"zai\": {} /* keep */\n}\n");
+        // 마지막 멤버를 지울 때 앞 형제의 주석은 남는다(쉼표는 지운다)
+        let t = "{\n  \"zai\": {}, /* keep me */\n  \"vibe-proxy\": { \"models\": {} }\n}\n";
+        let r = jsonc_remove(t, &["vibe-proxy"]).unwrap();
+        assert_eq!(r, "{\n  \"zai\": {} /* keep me */\n}\n");
+        // 앞줄의 // 주석이 같은 줄에 남는 내용을 삼키지 않는다
+        for (t, left) in [
+            ("{\"other\":{},// keep\n\"vibe-proxy\":{}}", json!({ "other": {} })),
+            ("{\n  // keep\n  \"vibe-proxy\": {}, \"x\": 1\n}\n", json!({ "x": 1 })),
+        ] {
+            let r = jsonc_remove(t, &["vibe-proxy"]).unwrap();
+            assert!(r.contains("// keep\n"), "{:?}", r);
+            assert_eq!(jsonc_parse(&r), Some(left), "{:?}", r);
+        }
+        let t = "{\n  \"zai\": {}, // keep\n  \"vibe-proxy\": {},\n}\n";
+        assert_eq!(jsonc_remove(t, &["vibe-proxy"]).unwrap(), "{\n  \"zai\": {}, // keep\n}\n");
         let t = "model = \"m\"\nmodel_provider = \"vibe-proxy\"\nmodel_reasoning_effort = \"high\"\n\n[x]\ny = 1\n";
         let r = toml_remove_top(&toml_remove_top(&toml_remove_top(t, "model_provider"), "model_reasoning_effort"), "model");
         assert_eq!(r, "\n[x]\ny = 1\n");
